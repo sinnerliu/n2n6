@@ -921,6 +921,71 @@ static ssize_t sendto_sock( SOCKET fd, const void * buf, size_t len, const n2n_s
     return sent;
 }
 
+/** 可靠发送：对于心跳/注册等关键控制包，在 WOULDBLOCK 时最多重试 max_retry 次。
+ *  每次重试前短暂让出 CPU（1ms），给发送缓冲区一点排空时间。
+ *  普通数据包仍使用 sendto_sock()，不受影响。
+ */
+static ssize_t sendto_sock_reliable( SOCKET fd, const void * buf, size_t len,
+                                     const n2n_sock_t * dest, int max_retry )
+{
+    struct sockaddr_in6 peer_addr;
+    socklen_t addr_len;
+    n2n_sock_str_t sockbuf;
+    int attempt;
+
+    fill_sockaddr( (struct sockaddr*) &peer_addr, sizeof(peer_addr), dest );
+    addr_len = (dest->family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+
+    for (attempt = 0; attempt <= max_retry; attempt++) {
+        ssize_t sent = sendto( fd, buf, len, 0,
+                               (struct sockaddr*) &peer_addr, addr_len );
+        if (sent >= 0) {
+            if (attempt > 0) {
+                traceEvent( TRACE_DEBUG, "sendto_reliable: succeeded after %d retries to %s",
+                            attempt, sock_to_cstr(sockbuf, dest) );
+            }
+            return sent;
+        }
+
+        /* 判断是否 WOULDBLOCK —— 只有这种情况值得重试 */
+        int is_wouldblock = 0;
+#ifdef _WIN32
+        int werr = WSAGetLastError();
+        if (werr == WSAEWOULDBLOCK) is_wouldblock = 1;
+#else
+        if (errno == EWOULDBLOCK || errno == EAGAIN) is_wouldblock = 1;
+#endif
+        if (!is_wouldblock || attempt == max_retry) {
+            /* 非 WOULDBLOCK 错误，或已达重试上限：降级报错并退出 */
+#ifdef _WIN32
+            char fallback[256];
+            int werr2 = WSAGetLastError();
+            const char *msg = n2n_win32_format_error(werr2, fallback, sizeof(fallback));
+            traceEvent( TRACE_WARNING,
+                        "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
+                        sock_to_cstr(sockbuf, dest), attempt, max_retry, werr2, msg );
+#else
+            traceEvent( TRACE_WARNING,
+                        "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
+                        sock_to_cstr(sockbuf, dest), attempt, max_retry,
+                        errno, strerror(errno) );
+#endif
+            return -1;
+        }
+
+        /* 缓冲区暂满：等待 1ms 再重试，让内核有机会排空发送队列 */
+        traceEvent( TRACE_DEBUG, "sendto_reliable: WOULDBLOCK to %s, retry %d/%d",
+                    sock_to_cstr(sockbuf, dest), attempt + 1, max_retry );
+#ifdef _WIN32
+        Sleep(1);
+#else
+        usleep(1000);
+#endif
+    }
+
+    return -1; /* unreachable, but keeps compiler happy */
+}
+
 /** Select the correct UDP socket based on destination address family */
 static inline SOCKET sock_for_dest( const n2n_edge_t * eee, const n2n_sock_t * dest )
 {
@@ -1314,7 +1379,8 @@ static void send_register_super( n2n_edge_t * eee,
     traceEvent( TRACE_INFO, "send REGISTER_SUPER to %s",
         sock_to_cstr( sockbuf, supernode ) );
 
-    sendto_sock( sock_for_dest(eee, supernode), pktbuf, idx, supernode );
+    /* 注册包是关键控制包，使用可靠发送（最多重试 5 次），防止 SOCKS5 大流量时被 WOULDBLOCK 静默丢弃 */
+    sendto_sock_reliable( sock_for_dest(eee, supernode), pktbuf, idx, supernode, 5 );
 
     /* Also register via alternate address family so supernode knows both our addresses */
     if (eee->supernode_alt.family != 0) {
@@ -1322,7 +1388,7 @@ static void send_register_super( n2n_edge_t * eee,
         if (alt_sock != -1) {
             traceEvent(TRACE_INFO, "send REGISTER_SUPER (alt) to %s",
                        sock_to_cstr(sockbuf, &eee->supernode_alt));
-            sendto_sock(alt_sock, pktbuf, idx, &eee->supernode_alt);
+            sendto_sock_reliable(alt_sock, pktbuf, idx, &eee->supernode_alt, 5);
         }
     }
 }
@@ -1770,7 +1836,8 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                     memcpy(probe.dstMac, scan->mac_addr, N2N_MAC_SIZE);
 
                     encode_PROBE(pktbuf, &idx, &cmn, &probe);
-                    sendto_sock(sock_for_dest(eee, keepalive_addr), pktbuf, idx, keepalive_addr);
+                    /* PROBE 包是保活关键包，使用可靠发送（最多重试 3 次） */
+                    sendto_sock_reliable(sock_for_dest(eee, keepalive_addr), pktbuf, idx, keepalive_addr, 3);
 
                     scan->last_probe_sent = now;
                     traceEvent(TRACE_INFO, "Keepalive PROBE sent to %s (idle %lds, interval %lds)",
@@ -2360,8 +2427,8 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
 
         /* 对该 supernode 尝试失败，增加避让次数并计算指数退避时间 */
         eee->consecutive_reg_failures++;
-        if (eee->consecutive_reg_failures > 6) {
-            eee->consecutive_reg_failures = 6; /* 最大避让大约 320 秒 */
+        if (eee->consecutive_reg_failures > 3) {
+            eee->consecutive_reg_failures = 3; /* 最大避让约 40 秒（原 6 次约 320 秒，降低以加快断线恢复） */
         }
         time_t backoff = 5 * (1 << eee->consecutive_reg_failures);
         time_t jitter = rand() % 5;
