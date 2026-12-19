@@ -253,6 +253,7 @@ struct peer_info {
     n2n_sock_t          last_conn_sock;       /* 上一次记录的直连套接字地址 */
     time_t              keepalive_interval;   /* 自适应保活探测周期 */
     int                 keepalive_success_count; /* 连续成功收到的保活 ACK 计数 */
+    time_t              last_proto_switch;    /* 最近一次 IPv4/IPv6 协议切换时间 */
 };
 
 struct n2n_edge; /* defined in edge.c */

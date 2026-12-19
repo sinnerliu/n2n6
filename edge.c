@@ -586,7 +586,11 @@ static int setup_sockets(n2n_edge_t *eee, int local_port) {
         return -1;
     }
 
-    eee->udp_sock6 = open_socket6(local_port, 1 /*bind ANY*/);
+    if (eee->sn_af != AF_INET) {
+        eee->udp_sock6 = open_socket6(local_port, 1 /*bind ANY*/);
+    } else {
+        eee->udp_sock6 = -1;
+    }
     
     int has_ipv4 = (eee->udp_sock != -1);
     int has_ipv6 = 0;
@@ -2218,30 +2222,66 @@ void set_peer_operational( n2n_edge_t * eee,
         /* Peer not in pending_peers - check if already in known_peers (late REGISTER_ACK) */
         scan = find_peer_by_mac(eee->known_peers, mac);
         if (scan) {
-            /* Peer already operational. Check if we should upgrade to IPv4 (more reliable) */
+            /* 节点已在线，按节点粘性选路与 30 秒冷却防抖处理延迟 REGISTER_ACK */
+            time_t now = n2n_now();
             int current_is_ipv6 = (scan->sock6.family == AF_INET6 && scan->sock.family == 0);
+            int current_is_ipv4 = (scan->sock.family == AF_INET && scan->sock6.family == 0);
             int new_is_ipv4 = (peer->family == AF_INET);
-            
+            int new_is_ipv6 = (peer->family == AF_INET6);
+            int direct_active = (scan->last_connection_type == 2 && scan->direct_seen > 0 && (now - scan->direct_seen) <= 20);
+            int in_cooldown = (scan->last_proto_switch > 0 && (now - scan->last_proto_switch) < 30);
+
             if (current_is_ipv6 && new_is_ipv4) {
-                /* Upgrade from IPv6 to IPv4 (better NAT traversal) */
-                scan->sock = *peer;
-                memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
-                scan->last_seen = n2n_now();
-                
+                if (direct_active || in_cooldown) {
+                    traceEvent( TRACE_DEBUG, "Ignoring redundant IPv4 REGISTER_ACK for %s (IPv6 %s)",
+                                macaddr_str(mac_buf, mac),
+                                direct_active ? "direct active" : "in switch cooldown" );
+                } else {
+                    /* IPv6 已失联且不在冷却期，平滑回退到 IPv4 */
+                    scan->sock = *peer;
+                    memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
+                    scan->last_seen = now;
+                    scan->direct_seen = now;
+                    scan->last_connection_type = 2;
+                    scan->last_conn_sock = *peer;
+                    scan->last_proto_switch = now;
+
+                    char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
+                    if (scan->assigned_ip != 0) {
+                        struct in_addr a;
+                        a.s_addr = htonl(scan->assigned_ip);
+                        inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
+                    }
+                    traceEvent( TRACE_NORMAL, "P2P fallback to IPv4 for %s [IP=%s] at %s (was IPv6)",
+                                macaddr_str( mac_buf, scan->mac_addr ), ip_buf,
+                                sock_to_cstr( sockbuf, peer ) );
+
+                    /* 补发 REGISTER 以确认新的 IPv4 地址 */
+                    send_register( eee, peer );
+                }
+            } else if (new_is_ipv6 && (scan->last_connection_type != 2 || (current_is_ipv4 && !direct_active)) && !in_cooldown) {
+                /* 当前为中继或 IPv4 已失联且不在冷却期，允许切换到 IPv6 P2P 直连 */
+                scan->sock6 = *peer;
+                memset(&scan->sock, 0, sizeof(n2n_sock_t));  /* Clear IPv4 completely */
+                scan->last_seen = now;
+                scan->direct_seen = now;
+                scan->last_connection_type = 2;
+                scan->last_conn_sock = *peer;
+                scan->last_proto_switch = now;
+
                 char ip_buf[INET_ADDRSTRLEN] = "0.0.0.0";
                 if (scan->assigned_ip != 0) {
                     struct in_addr a;
                     a.s_addr = htonl(scan->assigned_ip);
                     inet_ntop(AF_INET, &a, ip_buf, sizeof(ip_buf));
                 }
-                traceEvent( TRACE_NORMAL, "P2P upgraded to IPv4 for %s [IP=%s] at %s (was IPv6)",
+                traceEvent( TRACE_NORMAL, "P2P switched to IPv6 for %s [IP=%s] at %s",
                             macaddr_str( mac_buf, scan->mac_addr ), ip_buf,
                             sock_to_cstr( sockbuf, peer ) );
-                
-                /* Send REGISTER to confirm new address */
+
                 send_register( eee, peer );
             } else {
-                /* Already operational with same or better protocol - ignore duplicate REGISTER_ACK */
+                /* 已处于直连活跃期、冷却期或同协议栈，忽略冗余 REGISTER_ACK */
                 traceEvent( TRACE_DEBUG, "Ignoring duplicate REGISTER_ACK for %s (already operational via %s)",
                             macaddr_str(mac_buf, mac),
                             (scan->sock.family == AF_INET) ? "IPv4" : "IPv6" );
@@ -3209,7 +3249,9 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
             peer = peer->next;
             continue;
         }
-        sock_to_cstr(sockaddr, &peer->sock);
+        /* 若 IPv4 地址为空或为 0.0.0.0 且存在 IPv6 地址，则回退显示 IPv6 地址 */
+        const n2n_sock_t *disp_sock = ((peer->sock.family == 0 || is_empty_ip_address(&peer->sock)) && peer->sock6.family != 0)
+                                      ? &peer->sock6 : &peer->sock;
         const char *version = (peer->version[0] != '\0') ? peer->version : "unknown";
         const char *os_name = (peer->os_name[0] != '\0') ? peer->os_name : "unknown";
 
@@ -3226,7 +3268,7 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
                            id++,
                            macaddr_str(mac, peer->mac_addr),
                            virt_ip,
-                           sock_to_cstr(sockaddr, &peer->sock),
+                           sock_to_cstr(sockaddr, disp_sock),
                            version,
                            os_name);
         sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
@@ -3242,7 +3284,9 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
                 peer = peer->next;
                 continue;
             }
-            sock_to_cstr(sockaddr, &peer->sock);
+            /* 若 IPv4 地址为空或为 0.0.0.0 且存在 IPv6 地址，则回退显示 IPv6 地址 */
+            const n2n_sock_t *disp_sock = ((peer->sock.family == 0 || is_empty_ip_address(&peer->sock)) && peer->sock6.family != 0)
+                                          ? &peer->sock6 : &peer->sock;
             const char *version = (peer->version[0] != '\0') ? peer->version : "unknown";
             const char *os_name = (peer->os_name[0] != '\0') ? peer->os_name : "unknown";
 
@@ -3259,7 +3303,7 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
                                id++,
                                macaddr_str(mac, peer->mac_addr),
                                virt_ip,
-                               sock_to_cstr(sockaddr, &peer->sock),
+                               sock_to_cstr(sockaddr, disp_sock),
                                version,
                                os_name);
             sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
@@ -3282,7 +3326,9 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
                 peer = peer->next;
                 continue;
             }
-            sock_to_cstr(sockaddr, &peer->sock);
+            /* 若 IPv4 地址为空或为 0.0.0.0 且存在 IPv6 地址，则回退显示 IPv6 地址 */
+            const n2n_sock_t *disp_sock = ((peer->sock.family == 0 || is_empty_ip_address(&peer->sock)) && peer->sock6.family != 0)
+                                          ? &peer->sock6 : &peer->sock;
             const char *version = (peer->version[0] != '\0') ? peer->version : "unknown";
             const char *os_name = (peer->os_name[0] != '\0') ? peer->os_name : "unknown";
 
@@ -3299,7 +3345,7 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
                                id++,
                                macaddr_str(mac, peer->mac_addr),
                                virt_ip,
-                               sock_to_cstr(sockaddr, &peer->sock),
+                               sock_to_cstr(sockaddr, disp_sock),
                                version,
                                os_name);
             sendto(eee->mgmt_sock, udp_buf, msg_len, 0/*flags*/,
