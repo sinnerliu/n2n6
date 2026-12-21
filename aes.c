@@ -8,6 +8,8 @@
 
 #if (defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64))
 #define HAS_X86_AESNI 1
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define HAS_ARM64_AES 1
 #endif
 
 #if HAS_X86_AESNI
@@ -18,6 +20,14 @@
 #include <intrin.h>
 #else
 #include <cpuid.h>
+#endif
+#elif HAS_ARM64_AES
+#if defined(__linux__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#ifndef HWCAP_AES
+#define HWCAP_AES (1 << 3)
+#endif
 #endif
 #endif
 
@@ -180,6 +190,76 @@ static void aes_ni_key_setup_256(const uint8_t *key, __m128i *rk) {
     temp1 = _mm_xor_si128(temp1, _mm_slli_si128(temp1, 4));
     temp1 = _mm_xor_si128(temp1, temp2);
     rk[14] = temp1;
+}
+#elif HAS_ARM64_AES
+static int detect_arm64_aes(void) {
+#if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
+    return 1;
+#elif defined(__linux__)
+    return (getauxval(AT_HWCAP) & HWCAP_AES) != 0;
+#else
+    return 0;
+#endif
+}
+
+static inline void arm64_aesimc_block(uint8_t out[16], const uint8_t in[16]) {
+    __asm__ volatile(
+        ".arch_extension crypto\n\t"
+        "ld1 {v0.16b}, [%[in]]\n\t"
+        "aesimc v0.16b, v0.16b\n\t"
+        "st1 {v0.16b}, [%[out]]\n\t"
+        :
+        : [in] "r"(in), [out] "r"(out)
+        : "v0", "memory"
+    );
+}
+
+static void arm64_aes_encrypt_block(const uint8_t *rk, int nr,
+                                    const uint8_t in[16], uint8_t out[16]) {
+    const uint8_t *k = rk;
+    int r = nr - 1;
+    __asm__ volatile(
+        ".arch_extension crypto\n\t"
+        "ld1 {v0.16b}, [%[in]]\n\t"
+        "1:\n\t"
+        "ld1 {v1.16b}, [%[k]], #16\n\t"
+        "aese v0.16b, v1.16b\n\t"
+        "aesmc v0.16b, v0.16b\n\t"
+        "subs %w[r], %w[r], #1\n\t"
+        "b.ne 1b\n\t"
+        "ld1 {v1.16b}, [%[k]], #16\n\t"
+        "aese v0.16b, v1.16b\n\t"
+        "ld1 {v1.16b}, [%[k]]\n\t"
+        "eor v0.16b, v0.16b, v1.16b\n\t"
+        "st1 {v0.16b}, [%[out]]\n\t"
+        : [k] "+r"(k), [r] "+r"(r)
+        : [in] "r"(in), [out] "r"(out)
+        : "v0", "v1", "cc", "memory"
+    );
+}
+
+static void arm64_aes_decrypt_block(const uint8_t *rk, int nr,
+                                    const uint8_t in[16], uint8_t out[16]) {
+    const uint8_t *k = rk;
+    int r = nr - 1;
+    __asm__ volatile(
+        ".arch_extension crypto\n\t"
+        "ld1 {v0.16b}, [%[in]]\n\t"
+        "1:\n\t"
+        "ld1 {v1.16b}, [%[k]], #16\n\t"
+        "aesd v0.16b, v1.16b\n\t"
+        "aesimc v0.16b, v0.16b\n\t"
+        "subs %w[r], %w[r], #1\n\t"
+        "b.ne 1b\n\t"
+        "ld1 {v1.16b}, [%[k]], #16\n\t"
+        "aesd v0.16b, v1.16b\n\t"
+        "ld1 {v1.16b}, [%[k]]\n\t"
+        "eor v0.16b, v0.16b, v1.16b\n\t"
+        "st1 {v0.16b}, [%[out]]\n\t"
+        : [k] "+r"(k), [r] "+r"(r)
+        : [in] "r"(in), [out] "r"(out)
+        : "v0", "v1", "cc", "memory"
+    );
 }
 #endif
 
@@ -792,6 +872,12 @@ static void aes_internal_decrypt (const uint32_t rk[/*4*(Nr + 1)*/], int Nr, con
 
 
 int n2n_aes_ecb_decrypt (unsigned char *out, const unsigned char *in, n2n_aes_context_t *ctx) {
+#if HAS_ARM64_AES
+    if (ctx->use_ni) {
+        arm64_aes_decrypt_block(ctx->dec_key_ni, ctx->Nr, in, out);
+        return AES_BLOCK_SIZE;
+    }
+#endif
 
     aes_internal_decrypt(ctx->dec_rk, ctx->Nr, in, out);
 
@@ -801,6 +887,12 @@ int n2n_aes_ecb_decrypt (unsigned char *out, const unsigned char *in, n2n_aes_co
 
 // not used
 int n2n_aes_ecb_encrypt (unsigned char *out, const unsigned char *in, n2n_aes_context_t *ctx) {
+#if HAS_ARM64_AES
+    if (ctx->use_ni) {
+        arm64_aes_encrypt_block(ctx->enc_key_ni, ctx->Nr, in, out);
+        return AES_BLOCK_SIZE;
+    }
+#endif
 
     aes_internal_encrypt(ctx->enc_rk, ctx->Nr, in, out);
 
@@ -831,6 +923,20 @@ int n2n_aes_cbc_encrypt (unsigned char *out, const unsigned char *in, size_t in_
             
             feedback = state;
             _mm_storeu_si128((__m128i*)&out[i * AES_BLOCK_SIZE], state);
+        }
+        return n * AES_BLOCK_SIZE;
+    }
+#elif HAS_ARM64_AES
+    if (ctx->use_ni) {
+        uint8_t tmp[AES_BLOCK_SIZE];
+        memcpy(tmp, iv, AES_BLOCK_SIZE);
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t *src = &in[i * AES_BLOCK_SIZE];
+            for (size_t j = 0; j < AES_BLOCK_SIZE; j++) {
+                tmp[j] ^= src[j];
+            }
+            arm64_aes_encrypt_block(ctx->enc_key_ni, ctx->Nr, tmp, tmp);
+            memcpy(&out[i * AES_BLOCK_SIZE], tmp, AES_BLOCK_SIZE);
         }
         return n * AES_BLOCK_SIZE;
     }
@@ -871,6 +977,23 @@ int n2n_aes_cbc_decrypt (unsigned char *out, const unsigned char *in, size_t in_
             state = _mm_xor_si128(state, feedback);
             feedback = ct;
             _mm_storeu_si128((__m128i*)&out[i * AES_BLOCK_SIZE], state);
+        }
+        return n * AES_BLOCK_SIZE;
+    }
+#elif HAS_ARM64_AES
+    if (ctx->use_ni) {
+        uint8_t tmp[AES_BLOCK_SIZE];
+        uint8_t old[AES_BLOCK_SIZE];
+        memcpy(tmp, iv, AES_BLOCK_SIZE);
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t *src = &in[i * AES_BLOCK_SIZE];
+            uint8_t *dst = &out[i * AES_BLOCK_SIZE];
+            memcpy(old, src, AES_BLOCK_SIZE);
+            arm64_aes_decrypt_block(ctx->dec_key_ni, ctx->Nr, src, dst);
+            for (size_t j = 0; j < AES_BLOCK_SIZE; j++) {
+                dst[j] ^= tmp[j];
+            }
+            memcpy(tmp, old, AES_BLOCK_SIZE);
         }
         return n * AES_BLOCK_SIZE;
     }
@@ -942,6 +1065,22 @@ int n2n_aes_init (const unsigned char *key, size_t key_size, n2n_aes_context_t *
             }
             dec_rk[(*ctx)->Nr] = enc_rk[0];
         }
+    }
+#elif HAS_ARM64_AES
+    (*ctx)->use_ni = detect_arm64_aes();
+    if ((*ctx)->use_ni) {
+        int nr = (*ctx)->Nr;
+        /* 将大端序轮密钥字转换为 ARMv8 AES 指令所需的字节序（支持 128/192/256 位） */
+        for (int i = 0; i < 4 * (nr + 1); i++) {
+            PUTU32((*ctx)->enc_key_ni + i * 4, (*ctx)->enc_rk[i]);
+        }
+        /* 生成等价逆加密解密轮密钥 */
+        memcpy((*ctx)->dec_key_ni, (*ctx)->enc_key_ni + nr * 16, 16);
+        for (int r = 1; r < nr; r++) {
+            arm64_aesimc_block((*ctx)->dec_key_ni + r * 16,
+                               (*ctx)->enc_key_ni + (nr - r) * 16);
+        }
+        memcpy((*ctx)->dec_key_ni + nr * 16, (*ctx)->enc_key_ni, 16);
     }
 #else
     (*ctx)->use_ni = 0;
