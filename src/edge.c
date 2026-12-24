@@ -1834,7 +1834,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan = scan->next;
                 continue;
             }
-            if ( (now - scan->punch_reset_time) > 40 )
+            if ( (now - scan->punch_reset_time) > 20 )
             {
                 scan->punch_retry_count++;
                 if ( scan->punch_retry_count >= 3 ) {
@@ -2420,24 +2420,53 @@ void set_peer_operational( n2n_edge_t * eee,
         /* Peer not in pending_peers - check if already in known_peers (late REGISTER_ACK) */
         scan = find_peer_by_mac(eee->known_peers, mac);
         if (scan) {
-            /* Peer already operational. Check if we should upgrade to IPv4 (more reliable) */
+            /* 节点已在线，按活跃直连粘性与 30 秒切换冷却防抖处理延迟 REGISTER_ACK */
+            time_t now = n2n_now();
             int current_is_ipv6 = (scan->sock6.family == AF_INET6 && scan->sock.family == 0);
+            int current_is_ipv4 = (scan->sock.family == AF_INET && scan->sock6.family == 0);
             int new_is_ipv4 = (peer->family == AF_INET);
-            
+            int new_is_ipv6 = (peer->family == AF_INET6);
+            int direct_active = (scan->direct_seen > 0 && (now - scan->direct_seen) <= 20);
+            int in_cooldown = (scan->last_proto_switch > 0 && (now - scan->last_proto_switch) < 30);
+
             if (current_is_ipv6 && new_is_ipv4) {
-                /* Upgrade from IPv6 to IPv4 (better NAT traversal) */
-                scan->sock = *peer;
-                memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
-                scan->last_seen = n2n_now();
-                
-                traceEvent( TRACE_NORMAL, "P2P upgraded to IPv4 for %s at %s (was IPv6)",
+                if (direct_active || in_cooldown) {
+                    traceEvent( TRACE_DEBUG, "Ignoring redundant IPv4 REGISTER_ACK for %s (IPv6 %s)",
+                                macaddr_str(mac_buf, mac),
+                                direct_active ? "direct active" : "in switch cooldown" );
+                } else {
+                    /* IPv6 已失联且不在冷却期，平滑回退到 IPv4 */
+                    scan->sock = *peer;
+                    memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* 清空旧 IPv6 地址 */
+                    scan->last_seen = now;
+                    scan->direct_seen = now;
+                    scan->p2p_est_time = now;
+                    scan->last_proto_switch = now;
+
+                    traceEvent( TRACE_NORMAL, "P2P fallback to IPv4 for %s at %s (was IPv6)",
+                                PEER_ID(mac_buf, scan),
+                                sock_to_cstr( sockbuf, peer ) );
+
+                    /* 补发 REGISTER 确认新的 IPv4 地址 */
+                    send_register( eee, peer );
+                }
+            } else if (new_is_ipv6 && (scan->direct_seen == 0 || (current_is_ipv4 && !direct_active)) && !in_cooldown) {
+                /* 当前处于未直连状态或 IPv4 已失联且不在冷却期，平滑切换到 IPv6 直连 */
+                scan->sock6 = *peer;
+                memset(&scan->sock, 0, sizeof(n2n_sock_t));  /* 清空旧 IPv4 地址 */
+                scan->last_seen = now;
+                scan->direct_seen = now;
+                scan->p2p_est_time = now;
+                scan->last_proto_switch = now;
+
+                traceEvent( TRACE_NORMAL, "P2P switched to IPv6 for %s at %s",
                             PEER_ID(mac_buf, scan),
                             sock_to_cstr( sockbuf, peer ) );
-                
-                /* Send REGISTER to confirm new address */
+
+                /* 补发 REGISTER 确认新的 IPv6 地址 */
                 send_register( eee, peer );
             } else {
-                /* Already operational with same or better protocol - ignore duplicate REGISTER_ACK */
+                /* 已处于直连活跃期、切换冷却期或同协议栈，忽略冗余 REGISTER_ACK */
                 traceEvent( TRACE_DEBUG, "Ignoring duplicate REGISTER_ACK for %s (already operational via %s)",
                             macaddr_str(mac_buf, mac),
                             (scan->sock.family == AF_INET) ? "IPv4" : "IPv6" );
