@@ -78,28 +78,35 @@ static ssize_t transop_decode_twofish(n2n_trans_op_t *arg,
     size_t len = 0;
     transop_tf_t *priv = (transop_tf_t *)arg->priv;
 
-    if (((in_len - (TRANSOP_TF_VER_SIZE + TRANSOP_TF_SA_SIZE)) <= N2N_TRANSFORM_BUF_SIZE)
-     && (in_len >= (TRANSOP_TF_VER_SIZE + TRANSOP_TF_SA_SIZE + TRANSOP_TF_NONCE_SIZE))) {
+    if ((in_len >= (TRANSOP_TF_VER_SIZE + TRANSOP_TF_SA_SIZE + TRANSOP_TF_NONCE_SIZE))
+     && ((in_len - (TRANSOP_TF_VER_SIZE + TRANSOP_TF_SA_SIZE)) <= N2N_TRANSFORM_BUF_SIZE)) {
         size_t rem = in_len, idx = 0;
         uint8_t tf_enc_ver = 0;
         uint32_t sa_rx = 0;
 
         decode_uint8(&tf_enc_ver, inbuf, &rem, &idx);
         if (N2N_TWOFISH_TRANSFORM_VERSION == tf_enc_ver) {
+            size_t enc_len = in_len - (TRANSOP_TF_VER_SIZE + TRANSOP_TF_SA_SIZE);
             decode_uint32(&sa_rx, inbuf, &rem, &idx); /* SA ignored, single-key */
+
+            if (enc_len > out_len) {
+                traceEvent(TRACE_ERROR, "decode_twofish: outbuf too small (len=%zu, out_len=%zu)", enc_len, out_len);
+                return 0;
+            }
 
             traceEvent(TRACE_DEBUG, "decode_twofish %lu", in_len);
 
             /* Decrypt directly to outbuf — skip assembly, saves one copy */
             len = TwoFishDecryptRaw((uint8_t *)(inbuf + TRANSOP_TF_VER_SIZE + TRANSOP_TF_SA_SIZE),
                                     outbuf,
-                                    in_len - (TRANSOP_TF_VER_SIZE + TRANSOP_TF_SA_SIZE),
+                                    enc_len,
                                     priv->dec_tf);
-            if (len > 0) {
+            if (len > TRANSOP_TF_NONCE_SIZE) {
                 len -= TRANSOP_TF_NONCE_SIZE;
                 memmove(outbuf, outbuf + TRANSOP_TF_NONCE_SIZE, len);
             } else {
                 traceEvent(TRACE_ERROR, "decode_twofish decryption failed.");
+                len = 0;
             }
         } else {
             traceEvent(TRACE_ERROR, "decode_twofish unsupported version %u.", tf_enc_ver);
