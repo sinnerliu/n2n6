@@ -964,6 +964,69 @@ ssize_t sendto_sock( SOCKET fd, const void * buf, size_t len, const n2n_sock_t *
     return sent;
 }
 
+/** 可靠发送：对于心跳/注册等关键控制包，在 WOULDBLOCK 时最多重试 max_retry 次。
+ *  每次重试前短暂让出 CPU（1ms），给发送缓冲区一点排空时间。
+ *  普通数据包仍使用 sendto_sock()，不受影响。
+ */
+static ssize_t sendto_sock_reliable( SOCKET fd, const void * buf, size_t len,
+                                     const n2n_sock_t * dest, int max_retry )
+{
+    struct sockaddr_in6 peer_addr;
+    socklen_t addr_len;
+    n2n_sock_str_t sockbuf;
+    int attempt;
+
+    if( dest->family != AF_INET && dest->family != AF_INET6 )
+        return -1;
+
+    fill_sockaddr( (struct sockaddr*) &peer_addr, sizeof(peer_addr), dest );
+    addr_len = (dest->family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+
+    for (attempt = 0; attempt <= max_retry; attempt++) {
+        ssize_t sent = sendto( fd, buf, len, 0,
+                               (struct sockaddr*) &peer_addr, addr_len );
+        if (sent >= 0) {
+            if (attempt > 0) {
+                traceEvent( TRACE_DEBUG, "sendto_reliable: succeeded after %d retries to %s",
+                            attempt, sock_to_cstr(sockbuf, dest) );
+            }
+            return sent;
+        }
+
+        int is_wouldblock = 0;
+#ifdef _WIN32
+        int werr = WSAGetLastError();
+        if (werr == WSAEWOULDBLOCK) is_wouldblock = 1;
+#else
+        if (errno == EWOULDBLOCK || errno == EAGAIN) is_wouldblock = 1;
+#endif
+        if (!is_wouldblock || attempt == max_retry) {
+#ifdef _WIN32
+            int werr2 = WSAGetLastError();
+            traceEvent( TRACE_WARNING,
+                        "sendto_reliable: failed to %s after %d/%d attempts (err=%d)",
+                        sock_to_cstr(sockbuf, dest), attempt, max_retry, werr2 );
+#else
+            traceEvent( TRACE_WARNING,
+                        "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
+                        sock_to_cstr(sockbuf, dest), attempt, max_retry,
+                        errno, strerror(errno) );
+#endif
+            return -1;
+        }
+
+        traceEvent( TRACE_DEBUG, "sendto_reliable: WOULDBLOCK to %s, retry %d/%d",
+                    sock_to_cstr(sockbuf, dest), attempt + 1, max_retry );
+#ifdef _WIN32
+        Sleep(1);
+#else
+        usleep(1000);
+#endif
+    }
+
+    return -1;
+}
+
 /** Select the correct UDP socket based on destination address family */
 SOCKET sock_for_dest( const n2n_edge_t * eee, const n2n_sock_t * dest )
 {
@@ -1510,11 +1573,16 @@ static void send_register_super( n2n_edge_t * eee,
                                : sock_to_cstr( sockbuf, supernode ) );
     }
 
-    /* edge_send_to_sn targets sn1; for other supernodes (sn2 lookup) send directly. */
-    if ( supernode == &(eee->supernode) )
-        edge_send_to_sn(eee, pktbuf, idx);
-    else
-        sendto_sock( sock_for_dest(eee, supernode), pktbuf, idx, supernode );
+    /* edge_send_to_sn targets sn1; for other supernodes (sn2 lookup) send directly.
+     * 注册包是关键控制包，UDP 路径使用可靠发送防止大流量时被 WOULDBLOCK 静默丢弃。 */
+    if ( supernode == &(eee->supernode) ) {
+        if (eee->use_ws && eee->ws_conn.state == WS_OPEN)
+            ws_send(&eee->ws_conn, pktbuf, idx);
+        else
+            sendto_sock_reliable( sock_for_dest(eee, supernode), pktbuf, idx, supernode, 5 );
+    } else {
+        sendto_sock_reliable( sock_for_dest(eee, supernode), pktbuf, idx, supernode, 5 );
+    }
 
     /* Also register via the alternate address family so the supernode knows both (skip in WS mode). */
     if (cookie_mode == 0 && !eee->use_ws && eee->supernode_alt.family != 0 && eee->supernode_alt.family != supernode->family) {
@@ -1524,7 +1592,7 @@ static void send_register_super( n2n_edge_t * eee,
                        sn_is_ack_brother( eee, eee->sn_idx )
                        ? eee->sn_bak_masked
                        : sock_to_cstr(sockbuf, &eee->supernode_alt));
-            sendto_sock(alt_sock, pktbuf, idx, &eee->supernode_alt);
+            sendto_sock_reliable(alt_sock, pktbuf, idx, &eee->supernode_alt, 5);
         }
     }
 }

@@ -5,6 +5,11 @@ cmake_minimum_required(VERSION 3.7)
 set(N2N_VERSION 2.3_7.8)
 set(N2N_OSNAME ${CMAKE_SYSTEM_NAME})
 
+# 启用链接时优化策略检查（CMake >= 3.9）
+if(POLICY CMP0069)
+    cmake_policy(SET CMP0069 NEW)
+endif()
+
 # Append git revision if available (e.g., 2.3_6.3_r565_976242f)
 execute_process(
         COMMAND git rev-list --count HEAD
@@ -190,6 +195,12 @@ endif()
 
 # Dead code elimination
 if(NOT WIN32)
+    # 动态检测编译器是否支持 -maes 标志（仅在 x86 架构编译器上支持，ARM 上自动忽略）
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag("-maes" COMPILER_SUPPORT_MAES)
+    if(COMPILER_SUPPORT_MAES)
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -maes")
+    endif()
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ffunction-sections -fdata-sections")
     if(APPLE)
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-dead_strip")

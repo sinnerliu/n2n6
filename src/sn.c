@@ -8,6 +8,10 @@
  */
 
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "n2n.h"
 #include "n2n_transforms.h"
 #include "n2n_wire.h"
@@ -5052,6 +5056,47 @@ static int run_loop( n2n_sn_t * sss )
 
         if(rc > 0)
         {
+#if defined(__linux__)
+            #define SN_RECVMMSG_VLEN 16
+            static struct mmsghdr sn_msgs[SN_RECVMMSG_VLEN];
+            static struct iovec sn_iovecs[SN_RECVMMSG_VLEN];
+            static uint8_t sn_bufs[SN_RECVMMSG_VLEN][N2N_SN_PKTBUF_SIZE];
+            static struct sockaddr_storage sn_senders[SN_RECVMMSG_VLEN];
+            static int sn_mmsg_init = 0;
+
+            if (!sn_mmsg_init) {
+                memset(sn_msgs, 0, sizeof(sn_msgs));
+                for (int i = 0; i < SN_RECVMMSG_VLEN; i++) {
+                    sn_iovecs[i].iov_base = sn_bufs[i];
+                    sn_iovecs[i].iov_len = N2N_SN_PKTBUF_SIZE;
+                    sn_msgs[i].msg_hdr.msg_iov = &sn_iovecs[i];
+                    sn_msgs[i].msg_hdr.msg_iovlen = 1;
+                    sn_msgs[i].msg_hdr.msg_name = &sn_senders[i];
+                    sn_msgs[i].msg_hdr.msg_namelen = sizeof(sn_senders[i]);
+                }
+                sn_mmsg_init = 1;
+            }
+
+            SOCKET udp_fds[3] = { sss->sock, sss->sock6, sss->alt_sock };
+            for (int f = 0; f < 3; f++) {
+                SOCKET ufd = udp_fds[f];
+                if (ufd == -1 || !FD_ISSET(ufd, &socket_mask))
+                    continue;
+                for (int i = 0; i < SN_RECVMMSG_VLEN; i++)
+                    sn_msgs[i].msg_hdr.msg_namelen = sizeof(sn_senders[i]);
+                int retval = recvmmsg(ufd, sn_msgs, SN_RECVMMSG_VLEN, MSG_DONTWAIT, NULL);
+                if (retval > 0) {
+                    for (int r = 0; r < retval; r++) {
+                        ssize_t bread_m = sn_msgs[r].msg_len;
+                        if (bread_m > 0) {
+                            process_udp(sss, ufd, (struct sockaddr *)&sn_senders[r],
+                                        sn_msgs[r].msg_hdr.msg_namelen,
+                                        sn_bufs[r], bread_m, now, NULL);
+                        }
+                    }
+                }
+            }
+#else
             if (sss->sock != -1 && FD_ISSET(sss->sock, &socket_mask)) {
                 struct sockaddr_storage udp_sender_sock;
                 socklen_t udp_sender_len = sizeof(udp_sender_sock);
@@ -5090,6 +5135,7 @@ static int run_loop( n2n_sn_t * sss )
                                  udpalt_sender_len, pktbuf, bread, now, NULL );
                 }
             }
+#endif
 
             /* WebSocket: accept new connections */
             if (sss->ws_listen_sock >= 0 &&
