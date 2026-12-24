@@ -271,7 +271,7 @@ struct peer_info {
     time_t              last_probe_sent;   /* time last keepalive PROBE was sent */
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
-    uint8_t             punch_retry_count; /* number of punch retries, remove after max */
+    uint8_t             punch_retry_count; /* 打洞重试次数（用于低频退避冷却，防溢出封顶 255） */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */

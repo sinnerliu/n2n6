@@ -1752,7 +1752,7 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
     send_query_peer(eee, peer->mac_addr);
 }
 
-/** Drive the 5 rounds x 2s punch cadence; after a give-up retry every 40s. */
+/** 驱动 5 轮 × 2 秒打洞节奏；失败后采用低频退避重试（20s -> 60s -> 120s 封顶） */
 static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 {
     struct peer_info * scan = eee->pending_peers;
@@ -1829,29 +1829,21 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             continue;
         } else if ( scan->punch_failed )
         {
-            if ( scan->punch_retry_count >= 3 ) {
-                prev = scan;
-                scan = scan->next;
-                continue;
-            }
-            if ( (now - scan->punch_reset_time) > 20 )
+            /* 低频退避冷却：前 3 次 20 秒，3~5 次 60 秒，6 次及以后 120 秒封顶，不再永久放弃 */
+            int retry_cooldown = (scan->punch_retry_count < 3) ? 20 :
+                                 (scan->punch_retry_count < 6) ? 60 : 120;
+            if ( (now - scan->punch_reset_time) > retry_cooldown )
             {
-                scan->punch_retry_count++;
-                if ( scan->punch_retry_count >= 3 ) {
-                    traceEvent(TRACE_NORMAL, "Giving up on %s after %u punch retries, relay only",
-                               PEER_ID(mac_tmp, scan),
-                               scan->punch_retry_count);
-                    prev = scan;
-                    scan = scan->next;
-                    continue;
-                }
+                if ( scan->punch_retry_count < 255 )
+                    scan->punch_retry_count++;
                 scan->punch_failed = 0;
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
-                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u, backoff %ds)",
                            PEER_ID(mac_tmp, scan),
-                           scan->punch_retry_count);
+                           scan->punch_retry_count,
+                           retry_cooldown);
                 start_punch(eee, scan);
             }
         }
