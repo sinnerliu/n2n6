@@ -6,6 +6,19 @@
 
 n2n6 is forked from [mxre's n2n](https://github.com/mxre/n2n), adding STUN hole-punching, bypass proxy, WebSocket transport, traffic statistics and control, optimized transfer speed, and simplified usage.
 
+### Code Origin & Optimizations
+
+This branch (`lucktu_2.3_7.8`) is maintained by [sinnerliu/n2n6](https://github.com/sinnerliu/n2n6) and based on **[lucktu/n2n6 (`v2.3_7.8_r368`)](https://github.com/lucktu/n2n6/tree/v2.3_7.8_r368)**.
+
+Key optimizations added on top of `lucktu/n2n6` `v2.3_7.8_r368`:
+
+- **Hardware AES Acceleration (`src/aes.c`, `src/aes.h`)**: Added **x86 AES-NI** and **ARM64 (ARMv8) AES** hardware instruction acceleration (supporting 128/192/256-bit round key conversion) with runtime CPU capability detection and automatic fallback to pure C.
+- **CMake Build Compatibility (`CMakeLists.txt`)**: Added `CMP0069` policy check (CMake >= 3.9) and dynamic compiler flag detection for `-maes` (automatically enabled only on x86 and skipped on ARM/other architectures for clean cross-compilation).
+- **Reliable Control Packet Sending (`src/edge.c`)**: Added `sendto_sock_reliable()` for `REGISTER_SUPER` packets to retry briefly on `WOULDBLOCK` / `EAGAIN` (up to 5 attempts, 1ms interval), preventing silent packet drops and disconnects under heavy traffic.
+- **Linux `recvmmsg` Batch Receiving (`src/sn.c`)**: Enabled `recvmmsg` batch packet reception (up to 16 packets per call) on Linux for `sock`, `sock6`, and `alt_sock`, resetting `msg_namelen` before each call to prevent address truncation in mixed IPv4/IPv6 traffic.
+
+> **Compatibility Note**: This branch retains the upstream `v2.3_7.8_r368` **10-byte compact packet header**, which is incompatible with older `v2.3_7.1.x` (34-byte header) versions. Both `edge` and `supernode` must use matching versions in the same network.
+
 ### Quick Start
 
 **Supernode server**
@@ -59,7 +72,7 @@ supernode -Q 5646 # or nc -u 127.0.0.1 5646
 ### Build from Source
 
 ```bash
-git clone https://github.com/lucktu/n2n6.git
+git clone -b lucktu_2.3_7.8 https://github.com/sinnerliu/n2n6.git
 cd n2n6 && mkdir build && cd build
 cmake -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release ../
 make
@@ -97,6 +110,7 @@ If you have any questions about n2n6, feel free to join the QQ groups to contact
 
 ### Related
 
+- [lucktu/n2n6](https://github.com/lucktu/n2n6) - Upstream (`v2.3_7.8_r368`)
 - [mxre/n2n](https://github.com/mxre/n2n) - Upstream
 - [ntop/n2n](https://github.com/ntop/n2n) - Official n2n project
 
