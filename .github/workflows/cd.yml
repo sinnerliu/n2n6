@@ -145,7 +145,7 @@ jobs:
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
           DATE=$(date +'%Y%m%d')
-          N2N_VER=$(grep -E 'set\(N2N_VERSION' CMakeLists.txt | cut -d' ' -f2 | tr -d ')')
+          N2N_VER=$(grep -E '^set\(N2N_VERSION ' CMakeLists.txt | head -n 1 | cut -d' ' -f2 | tr -d ')\r')
           ARCH_PART=$(echo "${{ matrix.TARGET }}" | cut -d'-' -f1)
           REST_PART=$(echo "${{ matrix.TARGET }}" | cut -d'-' -f2-)
           PLATFORM_NAME="${REST_PART}-${ARCH_PART}"
@@ -317,7 +317,7 @@ jobs:
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
           DATE=$(date +'%Y%m%d')
-          N2N_VER=$(grep -E 'set\(N2N_VERSION' CMakeLists.txt | cut -d' ' -f2 | tr -d ')')
+          N2N_VER=$(grep -E '^set\(N2N_VERSION ' CMakeLists.txt | head -n 1 | cut -d' ' -f2 | tr -d ')\r')
           echo "RELEASE_NAME=n2n-v${N2N_VER}-${DATE}-${SHORT_SHA}" >> $GITHUB_ENV
 
       - name: Download all artifacts
