@@ -126,10 +126,6 @@ jobs:
             URL: mips-linux-muslsf
             artifact_name: linux_mips_musl
 
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            artifact_name: mac_x64_darwin
-
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.TARGET }}
@@ -273,26 +269,6 @@ jobs:
           file edge
           $STRIP edge
           $STRIP supernode
-
-      - name: macOS build
-        if: runner.os == 'macOS'
-        run: |
-          set -e
-          rm -rf build
-          mkdir -p build && cd build
-          # -arch x86_64: force x64 output on arm64 runners (macos-latest is arm64)
-          # NOTE: -msse4.2 intentionally omitted — caused regression on J1800 Docker
-          cmake .. \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-O2 -arch x86_64 -ffunction-sections -fdata-sections" \
-            -DCMAKE_C_FLAGS_RELEASE="-DNDEBUG" \
-            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-dead_strip -arch x86_64"
-          make -j$(sysctl -n hw.logicalcpu)
-          ./edge -h || true
-          ls -la
-          file edge
-          strip edge
-          strip supernode
 
       - name: Upload Single Build Artifact
         uses: actions/upload-artifact@v4
