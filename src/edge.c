@@ -4705,6 +4705,26 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
         pending->num_sockets = 2;
     }
 
+    /* 若本机 local_sock 未启用则直接从 udp_sock 读取真实绑定端口，避免携带 port=0 */
+    if (same_lan_net) {
+        n2n_sock_t best_local = matched_local;
+        uint16_t local_port = eee->local_sock.port;
+        if (local_port == 0 && eee->udp_sock != -1) {
+            struct sockaddr_in sa_local;
+            socklen_t sa_local_len = sizeof(sa_local);
+            if (getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0) {
+                local_port = ntohs(sa_local.sin_port);
+            }
+        }
+        if (local_port != 0) {
+            best_local.port = local_port;
+            pending->temp_local_sock = best_local;
+            pending->temp_local_sock_valid = 1;
+        } else {
+            same_lan_net = 0;
+        }
+    }
+
     if (same_pub_ip) {
         n2n_sock_str_t lanbuf;
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
@@ -4728,17 +4748,13 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
         if (same_lan_net) {
             /* 同子网但公网 IP 不同（双宽带/代理场景）：额外并发探测局域网真实端口 */
-            n2n_sock_t best_local = matched_local;
-            best_local.port = eee->local_sock.port;
-            pending->temp_local_sock = best_local;
-            pending->temp_local_sock_valid = 1;
-            send_register_with_local(eee, lan_sock, &best_local);
+            send_register_with_local(eee, lan_sock, &pending->temp_local_sock);
             if (pub_sock && pub_sock->family == AF_INET &&
                 pub_sock->port != 0 && pub_sock->port != lan_sock->port)
             {
                 n2n_sock_t lan_mapped = *lan_sock;
                 lan_mapped.port = pub_sock->port;
-                send_register_with_local(eee, &lan_mapped, &best_local);
+                send_register_with_local(eee, &lan_mapped, &pending->temp_local_sock);
             }
         } else {
             pending->temp_local_sock_valid = 0;
@@ -4770,6 +4786,9 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_round_time = 0;
     pending->lan_punch_start = 0;
     pending->lan_punch_done = 0;
+    /* 重置上一次的局域网候选状态，防止旧状态污染后续打洞轮次 */
+    pending->p2p_is_lan = 0;
+    pending->temp_local_sock_valid = 0;
     /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */
     pending->num_sockets = 1;
 
@@ -4792,18 +4811,28 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
             try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
             if ( same_lan_net ) {
                 n2n_sock_t best_local = matched_local;
-                best_local.port = eee->local_sock.port;
-                pending->sockets[1] = *lan_sock;
-                pending->num_sockets = 2;
-                pending->temp_local_sock = best_local;
-                pending->temp_local_sock_valid = 1;
-                send_register_with_local( eee, lan_sock, &best_local );
-                if ( pub_sock && pub_sock->family == AF_INET &&
-                     pub_sock->port != 0 && pub_sock->port != lan_sock->port )
-                {
-                    n2n_sock_t lan_mapped = *lan_sock;
-                    lan_mapped.port = pub_sock->port;
-                    send_register_with_local( eee, &lan_mapped, &best_local );
+                uint16_t local_port = eee->local_sock.port;
+                if (local_port == 0 && eee->udp_sock != -1) {
+                    struct sockaddr_in sa_local;
+                    socklen_t sa_local_len = sizeof(sa_local);
+                    if (getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0) {
+                        local_port = ntohs(sa_local.sin_port);
+                    }
+                }
+                if (local_port != 0) {
+                    best_local.port = local_port;
+                    pending->sockets[1] = *lan_sock;
+                    pending->num_sockets = 2;
+                    pending->temp_local_sock = best_local;
+                    pending->temp_local_sock_valid = 1;
+                    send_register_with_local( eee, lan_sock, &best_local );
+                    if ( pub_sock && pub_sock->family == AF_INET &&
+                         pub_sock->port != 0 && pub_sock->port != lan_sock->port )
+                    {
+                        n2n_sock_t lan_mapped = *lan_sock;
+                        lan_mapped.port = pub_sock->port;
+                        send_register_with_local( eee, &lan_mapped, &best_local );
+                    }
                 }
             }
         }
@@ -5221,14 +5250,24 @@ process_n2n_packet:
                         if ( same_lan_net ) {
                             /* 同子网但不同公网 IP：仅额外并发顺带探测一次局域网真实端口 */
                             n2n_sock_t best_local = matched_local;
-                            best_local.port = eee->local_sock.port;
-                            send_register_with_local(eee, &reg.sock, &best_local);
-                            if ( orig_sender && orig_sender->family == AF_INET &&
-                                 orig_sender->port != 0 && orig_sender->port != reg.sock.port )
-                            {
-                                n2n_sock_t lan_mapped = reg.sock;
-                                lan_mapped.port = orig_sender->port;
-                                send_register_with_local(eee, &lan_mapped, &best_local);
+                            uint16_t local_port = eee->local_sock.port;
+                            if (local_port == 0 && eee->udp_sock != -1) {
+                                struct sockaddr_in sa_local;
+                                socklen_t sa_local_len = sizeof(sa_local);
+                                if (getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0) {
+                                    local_port = ntohs(sa_local.sin_port);
+                                }
+                            }
+                            if (local_port != 0) {
+                                best_local.port = local_port;
+                                send_register_with_local(eee, &reg.sock, &best_local);
+                                if ( orig_sender && orig_sender->family == AF_INET &&
+                                     orig_sender->port != 0 && orig_sender->port != reg.sock.port )
+                                {
+                                    n2n_sock_t lan_mapped = reg.sock;
+                                    lan_mapped.port = orig_sender->port;
+                                    send_register_with_local(eee, &lan_mapped, &best_local);
+                                }
                             }
                         }
                     }
