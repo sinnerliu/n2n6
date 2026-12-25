@@ -1106,6 +1106,21 @@ static int same_subnet(const n2n_sock_t *sock1, const n2n_sock_t *sock2) {
     return 0;
 }
 
+/** 获取本机 UDP 真实监听端口：优先使用已记录的 local_sock.port，
+ *  为 0 时通过 getsockname 动态读取，避免局域网探测包携带 port=0。 */
+static uint16_t get_local_udp_port( n2n_edge_t * eee )
+{
+    uint16_t local_port = eee->local_sock.port;
+    if ( local_port == 0 && eee->udp_sock != -1 ) {
+        struct sockaddr_in sa_local;
+        socklen_t sa_local_len = sizeof(sa_local);
+        if ( getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0 ) {
+            local_port = ntohs(sa_local.sin_port);
+        }
+    }
+    return local_port;
+}
+
 /** Dynamically find best local IP that matches peer's subnet by enumerating all interfaces.
  *  Returns 1 and fills best_ip if found, 0 if not found. */
 static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock, n2n_sock_t * best_ip) {
@@ -1126,6 +1141,10 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
     if (pAddresses && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, pAddresses, &buflen) == NO_ERROR) {
         IP_ADAPTER_ADDRESSES *pCurrAddresses = pAddresses;
         while (pCurrAddresses) {
+            if (pCurrAddresses->OperStatus != IfOperStatusUp) {
+                pCurrAddresses = pCurrAddresses->Next;
+                continue;
+            }
             IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurrAddresses->FirstUnicastAddress;
             while (pUnicast) {
                 if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
@@ -1142,6 +1161,7 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
                         }
                         /* Check if this IP matches peer's subnet */
                         n2n_sock_t candidate;
+                        memset(&candidate, 0, sizeof(candidate));
                         candidate.family = AF_INET;
                         memcpy(candidate.addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
                         if (same_subnet(&candidate, peer_lan_sock)) {
@@ -1188,6 +1208,7 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
                     continue;
                 /* Check if this IP matches peer's subnet */
                 n2n_sock_t candidate;
+                memset(&candidate, 0, sizeof(candidate));
                 candidate.family = AF_INET;
                 memcpy(candidate.addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
                 if (same_subnet(&candidate, peer_lan_sock)) {
@@ -2258,13 +2279,17 @@ void try_send_register_lan( n2n_edge_t * eee,
     
     /* Dynamically find best local IP that matches peer's subnet */
     if (find_best_local_ip(eee, local_sock, &found_ip)) {
-        /* Found a better IP, prepare it with correct port */
-        best_local_sock.family = found_ip.family;
-        memcpy(best_local_sock.addr.v4, found_ip.addr.v4, IPV4_SIZE);
-        best_local_sock.port = eee->local_sock.port;  /* Use our own port */
-        found = 1;
-        traceEvent(TRACE_INFO, "Found better local IP %s for peer's subnet",
-                   sock_to_cstr(sockbuf, &best_local_sock));
+        uint16_t local_port = get_local_udp_port(eee);
+        if (local_port != 0) {
+            /* Found a better IP, prepare it with correct non-zero port */
+            memset(&best_local_sock, 0, sizeof(best_local_sock));
+            best_local_sock.family = found_ip.family;
+            memcpy(best_local_sock.addr.v4, found_ip.addr.v4, IPV4_SIZE);
+            best_local_sock.port = local_port;
+            found = 1;
+            traceEvent(TRACE_INFO, "Found better local IP %s for peer's subnet",
+                       sock_to_cstr(sockbuf, &best_local_sock));
+        }
     }
 
     if ( NULL == scan ) {
@@ -4708,14 +4733,7 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
     /* 若本机 local_sock 未启用则直接从 udp_sock 读取真实绑定端口，避免携带 port=0 */
     if (same_lan_net) {
         n2n_sock_t best_local = matched_local;
-        uint16_t local_port = eee->local_sock.port;
-        if (local_port == 0 && eee->udp_sock != -1) {
-            struct sockaddr_in sa_local;
-            socklen_t sa_local_len = sizeof(sa_local);
-            if (getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0) {
-                local_port = ntohs(sa_local.sin_port);
-            }
-        }
+        uint16_t local_port = get_local_udp_port(eee);
         if (local_port != 0) {
             best_local.port = local_port;
             pending->temp_local_sock = best_local;
@@ -4811,14 +4829,7 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
             try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
             if ( same_lan_net ) {
                 n2n_sock_t best_local = matched_local;
-                uint16_t local_port = eee->local_sock.port;
-                if (local_port == 0 && eee->udp_sock != -1) {
-                    struct sockaddr_in sa_local;
-                    socklen_t sa_local_len = sizeof(sa_local);
-                    if (getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0) {
-                        local_port = ntohs(sa_local.sin_port);
-                    }
-                }
+                uint16_t local_port = get_local_udp_port(eee);
                 if (local_port != 0) {
                     best_local.port = local_port;
                     pending->sockets[1] = *lan_sock;
@@ -5250,14 +5261,7 @@ process_n2n_packet:
                         if ( same_lan_net ) {
                             /* 同子网但不同公网 IP：仅额外并发顺带探测一次局域网真实端口 */
                             n2n_sock_t best_local = matched_local;
-                            uint16_t local_port = eee->local_sock.port;
-                            if (local_port == 0 && eee->udp_sock != -1) {
-                                struct sockaddr_in sa_local;
-                                socklen_t sa_local_len = sizeof(sa_local);
-                                if (getsockname(eee->udp_sock, (struct sockaddr*)&sa_local, &sa_local_len) == 0) {
-                                    local_port = ntohs(sa_local.sin_port);
-                                }
-                            }
+                            uint16_t local_port = get_local_udp_port(eee);
                             if (local_port != 0) {
                                 best_local.port = local_port;
                                 send_register_with_local(eee, &reg.sock, &best_local);
