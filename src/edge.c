@@ -1709,7 +1709,8 @@ static void send_probe_ack( n2n_edge_t * eee,
 static int is_empty_ip_address( const n2n_sock_t * sock );
 
 /** One punch round: PROBE+REGISTER back-to-back at the peer's latest known
- *  address (IPv6 only when both sides have a usable IPv6, else IPv4). */
+ *  address (IPv6 only when both sides have a usable IPv6, else IPv4).
+ *  若对端携带有效的局域网候选地址，则顺带向真实内网端口补发探测，提高局域网直连率。 */
 static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
 {
     int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6);
@@ -1721,6 +1722,24 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     } else if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
         send_probe(eee, &peer->sock, peer->mac_addr);
         send_register(eee, &peer->sock);
+    }
+
+    /* 后续轮次与退避重试中继续顺带探测局域网真实端口，防止 3 秒窗口过短错过直连 */
+    if ( eee->udp_sock != -1 &&
+         peer->num_sockets >= 2 &&
+         peer->sockets[1].family == AF_INET &&
+         peer->sockets[1].port != 0 )
+    {
+        if ( peer->sock.family != AF_INET ||
+             sock_equal(&peer->sockets[1], &peer->sock) != 0 )
+        {
+            send_probe(eee, &peer->sockets[1], peer->mac_addr);
+            if ( peer->temp_local_sock_valid ) {
+                send_register_with_local(eee, &peer->sockets[1], &peer->temp_local_sock);
+            } else {
+                send_register(eee, &peer->sockets[1]);
+            }
+        }
     }
 }
 
@@ -4666,26 +4685,54 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
                                struct peer_info * pending,
                                const n2n_sock_t * ipv6_candidate )
 {
-    int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    lan_sock->family != 0 && lan_sock->port != 0 &&
-                    eee->my_public_sock.family == AF_INET &&
-                    pub_sock->family == AF_INET &&
-                    memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
+    int has_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                  lan_sock && lan_sock->family == AF_INET && lan_sock->port != 0;
+    int same_pub_ip = has_lan &&
+                      eee->my_public_sock.family == AF_INET &&
+                      pub_sock && pub_sock->family == AF_INET &&
+                      memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
+    n2n_sock_t matched_local;
+    int same_lan_net = has_lan && find_best_local_ip(eee, lan_sock, &matched_local);
+    int same_lan = same_pub_ip || same_lan_net;
+
     pending->p2p_is_lan = same_lan ? 1 : 0;
 
+    if (has_lan) {
+        /* 保留对端真实内网端口供后续轮次探测，避免被公网映射端口覆盖 */
+        pending->sockets[1] = *lan_sock;
+        pending->num_sockets = 2;
+    }
+
     if (same_lan) {
-        n2n_sock_t lan = *lan_sock;
         n2n_sock_str_t lanbuf;
-        lan.port = pub_sock->port;
-        traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
-                   sock_to_cstr(lanbuf, &lan));
-        try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
+        traceEvent(TRACE_INFO, "%s - trying LAN direct: %s",
+                   same_pub_ip ? "Same public IP" : "Same LAN subnet",
+                   sock_to_cstr(lanbuf, lan_sock));
+        /* 优先使用对端真实内网端口 */
+        try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, lan_sock);
+        /* 若公网端口与内网端口不同，额外补发一次公网端口以兼容端口映射场景 */
+        if (pub_sock && pub_sock->family == AF_INET &&
+            pub_sock->port != 0 && pub_sock->port != lan_sock->port)
+        {
+            n2n_sock_t lan_mapped = *lan_sock;
+            lan_mapped.port = pub_sock->port;
+            if (pending->temp_local_sock_valid) {
+                send_register_with_local(eee, &lan_mapped, &pending->temp_local_sock);
+            } else {
+                send_register(eee, &lan_mapped);
+            }
+        }
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
-            n2n_sock_t lan = pending->sockets[1];
-            lan.port = pending->sockets[0].port;
-            send_register(eee, &lan);
+        if (has_lan) {
+            send_register(eee, lan_sock);
+            if (pub_sock && pub_sock->family == AF_INET &&
+                pub_sock->port != 0 && pub_sock->port != lan_sock->port)
+            {
+                n2n_sock_t lan_mapped = *lan_sock;
+                lan_mapped.port = pub_sock->port;
+                send_register(eee, &lan_mapped);
+            }
         }
     }
 
@@ -4720,8 +4767,20 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
          eee->sn_ipv6_support )
     {
-        /* Dual-stack supernode: sock6 came from a real IPv6 registration. */
-        try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
+        /* Dual-stack supernode: sock6 came from a real IPv6 registration.
+         * 若对端携带局域网地址且可能同网段，也并行尝试局域网 IPv4 直连竞速。 */
+        n2n_sock_t matched_local;
+        int try_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                      lan_sock && lan_sock->family == AF_INET && lan_sock->port != 0 &&
+                      ((eee->my_public_sock.family == AF_INET &&
+                        pub_sock && pub_sock->family == AF_INET &&
+                        memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0) ||
+                       find_best_local_ip(eee, lan_sock, &matched_local));
+        if ( try_lan ) {
+            try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, &pending->sock6 );
+        } else {
+            try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
+        }
     }
     else if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 )
     {
@@ -5108,17 +5167,29 @@ process_n2n_packet:
                 }
                 struct peer_info *scan = find_peer_by_mac(eee->known_peers, reg.srcMac);
                 if (NULL == scan) {
-                    if ( reg.sock.family != 0 && reg.sock.port != 0 &&
-                         eee->local_sock_ena &&
-                         eee->my_public_sock.family == AF_INET &&
-                         sender.family == AF_INET &&
-                         memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
+                    n2n_sock_t matched_local;
+                    int has_reg_lan = (reg.sock.family == AF_INET && reg.sock.port != 0);
+                    int same_pub_ip = has_reg_lan &&
+                                      eee->local_sock_ena &&
+                                      eee->my_public_sock.family == AF_INET &&
+                                      sender.family == AF_INET &&
+                                      memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0;
+                    int same_lan_net = has_reg_lan && find_best_local_ip(eee, &reg.sock, &matched_local);
+                    if ( same_pub_ip || same_lan_net )
                     {
+                        /* 保留对端真实内网端口，避免被公网映射端口覆盖 */
                         n2n_sock_t lan_sock = reg.sock;
-                        lan_sock.port = orig_sender->port;
-                        traceEvent(TRACE_INFO, "Rx REGISTER with LAN addr %s - trying LAN direct",
-                                   sock_to_cstr(sockbuf1, &lan_sock));
+                        traceEvent(TRACE_INFO, "Rx REGISTER with LAN addr %s (%s) - trying LAN direct",
+                                   sock_to_cstr(sockbuf1, &lan_sock),
+                                   same_pub_ip ? "same public IP" : "same LAN subnet");
                         try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &lan_sock);
+                        if ( orig_sender && orig_sender->family == AF_INET &&
+                             orig_sender->port != 0 && orig_sender->port != lan_sock.port )
+                        {
+                            n2n_sock_t lan_mapped = lan_sock;
+                            lan_mapped.port = orig_sender->port;
+                            send_register(eee, &lan_mapped);
+                        }
                     } else {
                         try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
                     }
@@ -5915,6 +5986,10 @@ process_n2n_packet:
                                 traceEvent(ip_changed ? TRACE_NORMAL : TRACE_INFO,
                                            "Our public address changed to %s",
                                            sock_to_cstr(sockbuf1, &eee->my_public_sock));
+                                /* 公网 IP 变化往往伴随网络切换，重新检测本地局域网 IP */
+                                if (ip_changed) {
+                                    set_localip(eee);
+                                }
 
                                 if (eee->nat_suppress_remap) {
                                     /* Fixed-port restore: keep the verdict from the random mapping */
