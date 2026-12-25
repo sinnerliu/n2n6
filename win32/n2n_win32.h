@@ -86,7 +86,7 @@ typedef unsigned long in_addr_t;
 
 #define N2N_IFNAMSIZ MAX_ADAPTER_NAME_LENGTH /* 256 */
 
-#define N2N_WRITE_QUEUE_SIZE 256
+#define N2N_WRITE_QUEUE_SIZE 512
 struct win_write_packet {
     uint8_t buf[1600];
     size_t len;
@@ -113,7 +113,7 @@ typedef struct tuntap_dev {
 
     /* Write queue + background write thread */
     CRITICAL_SECTION write_lock;
-    struct win_write_packet write_queue[N2N_WRITE_QUEUE_SIZE];
+    struct win_write_packet *write_queue;
     volatile int write_queue_head;
     volatile int write_queue_tail;
     HANDLE write_event;

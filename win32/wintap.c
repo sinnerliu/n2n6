@@ -351,7 +351,12 @@ int tuntap_open(struct tuntap_dev *device, struct tuntap_config* config) {
         exit(0);
     }
 
-    /* Initialize write queue and background write thread */
+    /* Initialize write queue (heap-allocated to avoid stack overflow) and background write thread */
+    device->write_queue = (struct win_write_packet *)calloc(N2N_WRITE_QUEUE_SIZE, sizeof(struct win_write_packet));
+    if (!device->write_queue) {
+        traceEvent(TRACE_ERROR, "Failed to allocate TAP write queue!");
+        exit(0);
+    }
     InitializeCriticalSection(&device->write_lock);
     device->write_queue_head = 0;
     device->write_queue_tail = 0;
@@ -363,6 +368,8 @@ int tuntap_open(struct tuntap_dev *device, struct tuntap_config* config) {
         if (device->write_event) CloseHandle(device->write_event);
         if (device->write_thread) CloseHandle(device->write_thread);
         DeleteCriticalSection(&device->write_lock);
+        free(device->write_queue);
+        device->write_queue = NULL;
         traceEvent(TRACE_ERROR, "Failed to create TAP write thread!");
         exit(0);
     }
@@ -374,6 +381,8 @@ int tuntap_open(struct tuntap_dev *device, struct tuntap_config* config) {
 
 static DWORD WINAPI tuntap_write_thread(LPVOID lpArg) {
     struct tuntap_dev *tuntap = (struct tuntap_dev *)lpArg;
+    if (!tuntap || !tuntap->write_queue)
+        return 1;
     OVERLAPPED overlap_write = {0};
     overlap_write.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
     if (!overlap_write.hEvent)
@@ -534,7 +543,7 @@ ssize_t tuntap_read_complete_overlapped(struct tuntap_dev *tuntap) {
 /* ************************************************ */
 
 ssize_t tuntap_write(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) {
-    if (!tuntap->write_thread_running)
+    if (!tuntap->write_thread_running || !tuntap->write_queue)
         return -1;
     if (len > 1600)
         return -1;
@@ -579,6 +588,10 @@ void tuntap_close(struct tuntap_dev *tuntap) {
         tuntap->write_event = NULL;
     }
     DeleteCriticalSection(&tuntap->write_lock);
+    if (tuntap->write_queue) {
+        free(tuntap->write_queue);
+        tuntap->write_queue = NULL;
+    }
 
     if (tuntap->device_handle != INVALID_HANDLE_VALUE) {
         /* Cancel pending I/O to wake up the TUN reader thread during shutdown. */
