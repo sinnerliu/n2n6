@@ -2420,12 +2420,19 @@ void set_peer_operational( n2n_edge_t * eee,
         scan->next = eee->known_peers;
         eee->known_peers = scan;
 
-        /* Store address: each peer uses ONLY ONE protocol stack (first successful wins) */
+        /* Store address: each peer uses ONLY ONE protocol stack (first successful wins).
+         * 仅在 display_sock4 中保留 IPv4 地址用于管理台展示，不影响 IPv6 直连选路。 */
         if (peer->family == AF_INET6) {
+            if (scan->sock.family == AF_INET)
+                scan->display_sock4 = scan->sock;
+            else if (scan->sockets[0].family == AF_INET)
+                scan->display_sock4 = scan->sockets[0];
             scan->sock6 = *peer;
             memset(&scan->sock, 0, sizeof(n2n_sock_t));  /* Clear IPv4 completely */
         } else {
             scan->sock = *peer;
+            if (peer->family == AF_INET)
+                scan->display_sock4 = *peer;
             memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
         }
         scan->last_seen = n2n_now();
@@ -4166,6 +4173,69 @@ static void fmt_bytes(char *buf, size_t bufsize, size_t bytes) {
 
 /** Read a datagram from the management UDP socket and take appropriate
  *  action. */
+/** 格式化管理台展示的对端地址：优先使用 display_sock4 展示 IPv4，保留 IPv6 直连且不再输出 unknown_af(0):0/ */
+static void format_mgmt_wan(char *wan, size_t wan_size, const struct peer_info *peer)
+{
+    n2n_sock_str_t sbuf, sbuf6;
+    const n2n_sock_t *v4 = NULL;
+
+    if (peer->sock.family == AF_INET)
+        v4 = &peer->sock;
+    else if (peer->display_sock4.family == AF_INET)
+        v4 = &peer->display_sock4;
+    else if (peer->sockets[0].family == AF_INET)
+        v4 = &peer->sockets[0];
+
+    if (v4 != NULL) {
+        snprintf(wan, wan_size, "%s", sock_to_cstr(sbuf, v4));
+        if (peer->sock6.family != 0) {
+            const char *v6 = sock_to_cstr(sbuf6, &peer->sock6);
+            size_t cur = strlen(wan);
+            int budget = 48 - (int)cur - 1; /* column width - primary - '/' */
+            if (budget >= 6) {
+                wan[cur++] = '/';
+                if ((int)strlen(v6) <= budget) {
+                    strcpy(wan + cur, v6);
+                } else {
+                    const char *port = strrchr(v6, ':');
+                    int port_len = port ? (int)strlen(port) : 0;
+                    int addr_max = budget - port_len;
+                    if (addr_max < 3) addr_max = 3;
+                    int w = 0;
+                    while (w < addr_max - 2 && v6[w]) { wan[cur + w] = v6[w]; w++; }
+                    wan[cur + w++] = '*';
+                    wan[cur + w++] = ']';
+                    if (port && w + port_len <= budget)
+                        memcpy(wan + cur + w, port, port_len + 1);
+                    else
+                        wan[cur + w] = '\0';
+                }
+            }
+        }
+    } else if (peer->sock6.family != 0) {
+        const char *v6 = sock_to_cstr(sbuf6, &peer->sock6);
+        int budget = 48;
+        if ((int)strlen(v6) <= budget) {
+            snprintf(wan, wan_size, "%s", v6);
+        } else {
+            const char *port = strrchr(v6, ':');
+            int port_len = port ? (int)strlen(port) : 0;
+            int addr_max = budget - port_len;
+            if (addr_max < 3) addr_max = 3;
+            int w = 0;
+            while (w < addr_max - 2 && v6[w]) { wan[w] = v6[w]; w++; }
+            wan[w++] = '*';
+            wan[w++] = ']';
+            if (port && w + port_len <= budget)
+                memcpy(wan + w, port, port_len + 1);
+            else
+                wan[w] = '\0';
+        }
+    } else {
+        snprintf(wan, wan_size, "-");
+    }
+}
+
 static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
     uint8_t udp_buf[N2N_PKT_BUF_SIZE];      /* Complete UDP packet */
     ssize_t recvlen;
@@ -4426,33 +4496,8 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
         }
 
         {
-            n2n_sock_str_t sbuf, sbuf6;
             char wan[64];
-            snprintf(wan, sizeof(wan), "%s", sock_to_cstr(sbuf, &peer->sock));
-            if (peer->sock6.family != 0) {
-                const char *v6 = sock_to_cstr(sbuf6, &peer->sock6);
-                size_t cur = strlen(wan);
-                int budget = 48 - (int)cur - 1; /* column width - primary - '/' */
-                if (budget >= 6) {
-                    wan[cur++] = '/';
-                    if ((int)strlen(v6) <= budget) {
-                        strcpy(wan + cur, v6);
-                    } else {
-                        const char *port = strrchr(v6, ':');
-                        int port_len = port ? (int)strlen(port) : 0;
-                        int addr_max = budget - port_len;
-                        if (addr_max < 3) addr_max = 3;
-                        int w = 0;
-                        while (w < addr_max - 2 && v6[w]) { wan[cur + w] = v6[w]; w++; }
-                        wan[cur + w++] = '*';
-                        wan[cur + w++] = ']';
-                        if (port && w + port_len <= budget)
-                            memcpy(wan + cur + w, port, port_len + 1);
-                        else
-                            wan[cur + w] = '\0';
-                    }
-                }
-            }
+            format_mgmt_wan(wan, sizeof(wan), peer);
             msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
                                " %2u  %-17s  %-15s  %-48s  %-9s  %-7.7s  %s\n",
                                id++, macaddr_str(mac, peer->mac_addr), virt_ip,
@@ -4497,33 +4542,8 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
         }
 
         {
-            n2n_sock_str_t sbuf, sbuf6;
             char wan[64];
-            snprintf(wan, sizeof(wan), "%s", sock_to_cstr(sbuf, &peer->sock));
-            if (peer->sock6.family != 0) {
-                const char *v6 = sock_to_cstr(sbuf6, &peer->sock6);
-                size_t cur = strlen(wan);
-                int budget = 48 - (int)cur - 1; /* column width - primary - '/' */
-                if (budget >= 6) {
-                    wan[cur++] = '/';
-                    if ((int)strlen(v6) <= budget) {
-                        strcpy(wan + cur, v6);
-                    } else {
-                        const char *port = strrchr(v6, ':');
-                        int port_len = port ? (int)strlen(port) : 0;
-                        int addr_max = budget - port_len;
-                        if (addr_max < 3) addr_max = 3;
-                        int w = 0;
-                        while (w < addr_max - 2 && v6[w]) { wan[cur + w] = v6[w]; w++; }
-                        wan[cur + w++] = '*';
-                        wan[cur + w++] = ']';
-                        if (port && w + port_len <= budget)
-                            memcpy(wan + cur + w, port, port_len + 1);
-                        else
-                            wan[cur + w] = '\0';
-                    }
-                }
-            }
+            format_mgmt_wan(wan, sizeof(wan), peer);
             /* '*' replaces the row number for the current community relay so
              * all following columns stay aligned (no extra shifting column). */
             char seq[12]; /* "%2u" may print up to 10 digits for a full int id */
@@ -5612,6 +5632,8 @@ process_n2n_packet:
                     }
 
                     if (!addr_changed) {
+                        if (pi.sockets[0].family == AF_INET)
+                            known->display_sock4 = pi.sockets[0];
                         if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
                             pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
                             known->sockets[1] = pi.sockets[1];
@@ -5667,6 +5689,7 @@ process_n2n_packet:
                     if (pi.sockets[0].family == AF_INET) {
                         pending->sock = pi.sockets[0];
                         pending->sockets[0] = pi.sockets[0];
+                        pending->display_sock4 = pi.sockets[0];
                     }
                     if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
                         pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
@@ -5696,6 +5719,8 @@ process_n2n_packet:
                 memcpy(pending->mac_addr, pi.mac, N2N_MAC_SIZE);
                 pending->sock = pi.sockets[0];
                 pending->sockets[0] = pi.sockets[0];
+                if (pi.sockets[0].family == AF_INET)
+                    pending->display_sock4 = pi.sockets[0];
                 pending->num_sockets = 1;
                 if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
                     pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {

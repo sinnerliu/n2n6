@@ -254,6 +254,7 @@ struct peer_info {
     n2n_mac_t           mac_addr;
     n2n_sock_t          sock;              /* IPv4 public address (family=0 if unavailable) */
     n2n_sock_t          sock6;             /* IPv6 public address (family=0 if unavailable) */
+    n2n_sock_t          display_sock4;     /* IPv4 address for mgmt display only (preserved when IPv6 direct clears sock) */
     int                 num_sockets;       /* 1=public only, 2=public+LAN */
     n2n_sock_t          sockets[2];        /* [0]=public (primary), [1]=LAN */
     uint8_t             nat_type;          /* N2N_NAT_* as reported by the edge (0 if not reported) */
