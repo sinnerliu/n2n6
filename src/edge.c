@@ -2416,8 +2416,15 @@ void set_peer_operational( n2n_edge_t * eee,
             memcmp(peer, &scan->last_p2p_log_addr, sizeof(n2n_sock_t))) {
             char mac_buf[18];
             n2n_sock_str_t sockbuf;
-            traceEvent( TRACE_NORMAL, "P2P direct with %s at %s",
-                        PEER_ID(mac_buf, scan), sock_to_cstr( sockbuf, peer ) );
+            n2n_sock_str_t wanbuf;
+            n2n_sock_str_t lanbuf;
+            const char *wan_str = (scan->sockets[0].family != 0)
+                                ? sock_to_cstr(wanbuf, &scan->sockets[0]) : "none";
+            const char *lan_str = (scan->num_sockets >= 2 && scan->sockets[1].family != 0)
+                                ? sock_to_cstr(lanbuf, &scan->sockets[1]) : "none";
+            traceEvent( TRACE_NORMAL, "P2P direct with %s at %s (wan=%s lan=%s)",
+                        PEER_ID(mac_buf, scan), sock_to_cstr( sockbuf, peer ),
+                        wan_str, lan_str );
             memcpy(scan->last_p2p_log_mac, scan->mac_addr, N2N_MAC_SIZE);
             memcpy(&scan->last_p2p_log_addr, peer, sizeof(n2n_sock_t));
         }
@@ -5448,20 +5455,6 @@ process_n2n_packet:
                 }
             }
 
-            if (pi.assigned_ip) {
-                traceEvent(TRACE_INFO, "Rx PEER_INFO for %s [%u.%u.%u.%u] at %s%s",
-                           macaddr_str(mac_buf1, pi.mac),
-                           (pi.assigned_ip>>24)&0xFF, (pi.assigned_ip>>16)&0xFF,
-                           (pi.assigned_ip>>8)&0xFF, pi.assigned_ip&0xFF,
-                           sock_to_cstr(sockbuf1, &pi.sockets[0]),
-                           do_punch ? " [PUNCH]" : "");
-            } else {
-                traceEvent(TRACE_INFO, "Rx PEER_INFO for %s at %s%s",
-                           macaddr_str(mac_buf1, pi.mac),
-                           sock_to_cstr(sockbuf1, &pi.sockets[0]),
-                           do_punch ? " [PUNCH]" : "");
-            }
-
             /* If peer is in same LAN as supernode, replace its private IP
              * with supernode's public IP (keeping peer's port). */
             if ((pi.aflags & N2N_AFLAGS_SAME_LAN_AS_SN) && eee->supernode.family != 0) {
@@ -5473,6 +5466,28 @@ process_n2n_packet:
                     }
                     traceEvent(TRACE_INFO, "SAME_LAN_AS_SN: replaced IPv4 with SN IP %s",
                                sock_to_cstr(sockbuf1, &pi.sockets[0]));
+                }
+            }
+
+            {
+                n2n_sock_str_t lanbuf;
+                const char *wan_str = (pi.sockets[0].family != 0)
+                                    ? sock_to_cstr(sockbuf1, &pi.sockets[0]) : "none";
+                const char *lan_str = ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                                       pi.sockets[1].family != 0 && pi.sockets[1].port != 0)
+                                    ? sock_to_cstr(lanbuf, &pi.sockets[1]) : "none";
+                if (pi.assigned_ip) {
+                    traceEvent(TRACE_INFO, "Rx PEER_INFO for %s [%u.%u.%u.%u] wan=%s lan=%s%s",
+                               macaddr_str(mac_buf1, pi.mac),
+                               (pi.assigned_ip>>24)&0xFF, (pi.assigned_ip>>16)&0xFF,
+                               (pi.assigned_ip>>8)&0xFF, pi.assigned_ip&0xFF,
+                               wan_str, lan_str,
+                               do_punch ? " [PUNCH]" : "");
+                } else {
+                    traceEvent(TRACE_INFO, "Rx PEER_INFO for %s wan=%s lan=%s%s",
+                               macaddr_str(mac_buf1, pi.mac),
+                               wan_str, lan_str,
+                               do_punch ? " [PUNCH]" : "");
                 }
             }
 
