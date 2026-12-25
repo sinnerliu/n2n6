@@ -549,6 +549,7 @@ ssize_t tuntap_write(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) 
         return -1;
 
     EnterCriticalSection(&tuntap->write_lock);
+    int was_empty = (tuntap->write_queue_head == tuntap->write_queue_tail);
     int next_tail = (tuntap->write_queue_tail + 1) % N2N_WRITE_QUEUE_SIZE;
     if (next_tail == tuntap->write_queue_head) {
         LeaveCriticalSection(&tuntap->write_lock);
@@ -562,7 +563,10 @@ ssize_t tuntap_write(struct tuntap_dev *tuntap, unsigned char *buf, size_t len) 
     tuntap->write_queue_tail = next_tail;
     LeaveCriticalSection(&tuntap->write_lock);
 
-    SetEvent(tuntap->write_event);
+    /* 仅在队列从空变为非空时唤醒写线程，避免高速收包时频繁陷入内核态 */
+    if (was_empty) {
+        SetEvent(tuntap->write_event);
+    }
     return (ssize_t)len;
 }
 

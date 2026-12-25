@@ -68,15 +68,6 @@ SOCKET open_socket(uint16_t local_port, int bind_any) {
     }
 #endif
 
-#ifdef _WIN32
-    /* Windows default UDP buffer is only 8KB, increase to 1MB for throughput */
-    {
-        int bufsize = 1024 * 1024;
-        setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, (const char*)&bufsize, sizeof(bufsize));
-        setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, (const char*)&bufsize, sizeof(bufsize));
-    }
-#endif
-
     memset(&local_address, 0, sizeof(local_address));
     local_address.sin_family = AF_INET;
     local_address.sin_port = htons(local_port);
@@ -104,19 +95,19 @@ SOCKET open_socket(uint16_t local_port, int bind_any) {
      * and rate-limit, capping tunnel throughput well below line rate (~53 Mbps
      * vs ~82 Mbps for the same link). A null DSCP avoids that classification. */
     { int tos = 0; setsockopt(sock_fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos)); }
+#ifndef _WIN32
     {
         int buf_sz = 2 * 1024 * 1024;  /* 2MB */
-#ifdef _WIN32
-        /* Windows default UDP rcvbuf is only 8-64KB, causing burst packet loss
-         * when the main loop is briefly delayed (PEERS_LOCK, keepalive, etc.).
-         * Linux is already set to 2MB. Windows may silently reduce to a lower
-         * value if the requested size exceeds the system max, but 2MB is safe. */
+        setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+        setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    }
+#else
+    {
+        int buf_sz = 2 * 1024 * 1024;  /* 2MB */
         setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, (const char*)&buf_sz, sizeof(buf_sz));
         setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, (const char*)&buf_sz, sizeof(buf_sz));
-#else
-        setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
-#endif
     }
+#endif
 
     return sock_fd;
 }
@@ -159,6 +150,13 @@ SOCKET open_socket6(uint16_t local_port, int bind_any) {
         int bufsize = 2 * 1024 * 1024;
         setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, (const char*)&bufsize, sizeof(bufsize));
         setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, (const char*)&bufsize, sizeof(bufsize));
+    }
+#else
+    /* Linux IPv6 同样补齐 2MB 收发缓冲区，减少突发丢包与 EAGAIN */
+    {
+        int bufsize = 2 * 1024 * 1024;
+        setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+        setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
     }
 #endif
 

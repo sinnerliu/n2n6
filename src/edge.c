@@ -23,6 +23,10 @@
  *
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "n2n.h"
 #include "n2n_transforms.h"
 #include "speck.h"
@@ -4931,6 +4935,63 @@ static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
         goto process_n2n_packet;
     }
 
+#ifdef __linux__
+    /* Linux 下使用 recvmmsg 批量收包（IPv4/IPv6 独立缓存槽位，避免交替调用时丢包或串包） */
+    {
+        #define EDGE_RECVMMSG_VLEN 16
+        typedef struct {
+            int inited;
+            int idx;
+            int cnt;
+            struct mmsghdr msgs[EDGE_RECVMMSG_VLEN];
+            struct iovec iovecs[EDGE_RECVMMSG_VLEN];
+            uint8_t bufs[EDGE_RECVMMSG_VLEN][BYPASS_PKT_BUF_SIZE];
+            struct sockaddr_in6 senders[EDGE_RECVMMSG_VLEN];
+        } edge_rx_batch_t;
+        static edge_rx_batch_t rx_batches[2];
+        int slot = (fd == eee->udp_sock6) ? 1 : 0;
+        edge_rx_batch_t *b = &rx_batches[slot];
+
+        if (!b->inited) {
+            memset(b->msgs, 0, sizeof(b->msgs));
+            for (int bi = 0; bi < EDGE_RECVMMSG_VLEN; bi++) {
+                b->iovecs[bi].iov_base = b->bufs[bi];
+                b->iovecs[bi].iov_len  = sizeof(b->bufs[bi]);
+                b->msgs[bi].msg_hdr.msg_iov    = &b->iovecs[bi];
+                b->msgs[bi].msg_hdr.msg_iovlen = 1;
+                b->msgs[bi].msg_hdr.msg_name   = &b->senders[bi];
+                b->msgs[bi].msg_hdr.msg_namelen = sizeof(b->senders[bi]);
+            }
+            b->inited = 1;
+        }
+
+        if (b->idx >= b->cnt) {
+            for (int bi = 0; bi < EDGE_RECVMMSG_VLEN; bi++) {
+                b->msgs[bi].msg_hdr.msg_namelen = sizeof(b->senders[bi]);
+            }
+            int retval = recvmmsg(fd, b->msgs, EDGE_RECVMMSG_VLEN, MSG_DONTWAIT, NULL);
+            if (retval <= 0) {
+                if (retval < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    traceEvent(TRACE_DEBUG, "recvmmsg failed with %s", strerror(errno));
+                }
+                b->idx = 0;
+                b->cnt = 0;
+                return 0;
+            }
+            b->idx = 0;
+            b->cnt = retval;
+        }
+
+        {
+            int cur = b->idx++;
+            recvlen = (ssize_t)b->msgs[cur].msg_len;
+            if (recvlen > (ssize_t)sizeof(udp_buf))
+                recvlen = (ssize_t)sizeof(udp_buf);
+            memcpy(udp_buf, b->bufs[cur], (size_t)recvlen);
+            memcpy(&sender_sock, &b->senders[cur], sizeof(sender_sock));
+        }
+    }
+#else
     i = sizeof(sender_sock);
     recvlen = recvfrom(fd, udp_buf, sizeof(udp_buf), 0/*flags*/,
                       (struct sockaddr*) &sender_sock, (socklen_t*) &i);
@@ -4950,6 +5011,7 @@ static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
 
         return 0; /* failed to receive data from UDP — queue drained or error */
     }
+#endif
 
     /* Determine sender address from socket family */
     sender.family = (uint8_t) sender_sock.sin6_family;
