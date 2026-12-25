@@ -106,6 +106,24 @@ static inline const char * peer_id_str_impl(char *buf, uint32_t assigned_ip, con
 static int default_ip_assignment = 0;
 static int initial_connection_complete = 0;
 
+/** 仅在尚未完成后台化且开启 daemon 模式时执行一次 daemon(0, 0) */
+static void maybe_daemonize( n2n_edge_t * eee )
+{
+    if (!initial_connection_complete && eee->daemon) {
+#ifdef N2N_HAVE_DAEMON
+        useSyslog = 1; /* traceEvent output now goes to syslog. */
+#ifdef __linux__
+        prctl(PR_SET_KEEPCAPS, 1L);
+#endif
+        if ( -1 == daemon( 0, 0 ) ) {
+            traceEvent( TRACE_ERROR, "Failed to become daemon." );
+            exit(-5);
+        }
+#endif
+        initial_connection_complete = 1;
+    }
+}
+
 /* Global flag set by signal handler to request graceful shutdown */
 static volatile int g_edge_running = 1;
 
@@ -6112,19 +6130,7 @@ process_n2n_packet:
                                        eee->supernode.family == AF_INET6 ? "IPv6" : "IPv4");
                         }
 
-                        if (!initial_connection_complete && eee->daemon) {
-#ifdef N2N_HAVE_DAEMON
-                            useSyslog = 1; /* traceEvent output now goes to syslog. */
-#ifdef __linux__
-                            prctl(PR_SET_KEEPCAPS, 1L);
-#endif
-                            if ( -1 == daemon( 0, 0 ) ) {
-                                traceEvent( TRACE_ERROR, "Failed to become daemon." );
-                                exit(-5);
-                            }
-#endif
-                            initial_connection_complete = 1;
-                        }
+                        maybe_daemonize(eee);
 
                         /* NAT detection is IPv4-only: a family flip is not an address change */
                         if ( ra.sock.family == AF_INET )
@@ -8172,6 +8178,12 @@ static int run_loop(n2n_edge_t * eee )
         /* Finished processing select data. */
 
         update_supernode_reg(eee, nowTime);
+
+        /* Supernode 启动时不可达的兜底：10 秒后自动进入后台继续重连，避免卡死终端或阻塞开机脚本 */
+        if (!initial_connection_complete && eee->daemon && (nowTime - eee->start_time) >= 10) {
+            traceEvent(TRACE_WARNING, "No REGISTER_SUPER_ACK after 10s, entering background and retrying");
+            maybe_daemonize(eee);
+        }
         PEERS_LOCK(eee);
         /* WS mode disables P2P hole-punching, forces relay via supernode */
         if (!eee->use_ws) {
