@@ -73,6 +73,8 @@
 #define PUNCH_ROUND_INTERVAL            2    /* sec: time between punch rounds */
 #define PUNCH_PULSE_EXTRA_COUNT         2    /* 每轮打洞额外补发的脉冲组数（含首组共 3 组） */
 #define PUNCH_PULSE_INTERVAL_MS         60   /* 毫秒：非阻塞脉冲连发间隔 */
+#define PUNCH_IPV4_STAGGER_MS           100  /* 毫秒：双栈均可用时优先发 IPv6，延迟 100ms 后再补发 IPv4 */
+#define PCP_V6_RETRY_SECS               300  /* 秒：网关不支持 IPv6 PCP 时的重试退避间隔 */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
@@ -418,6 +420,7 @@ static int edge_init(n2n_edge_t * eee)
     eee->pcp_v6_active = 0;
     memset(eee->pcp_v6_addr, 0, sizeof(eee->pcp_v6_addr));
     eee->pcp_v6_port = 0;
+    eee->pcp_v6_last_try = 0;
     eee->birthday_disabled = 0;
     eee->has_any_direct_sock = 0;
     eee->has_pending_pulses = 0;
@@ -627,6 +630,119 @@ static inline void edge_rx_batch_reset(void)
 }
 #endif
 
+/* 刷新本机可路由公网 IPv6 GUA（2000::/3）；返回 1=地址或端口发生变化，0=无变化 */
+static int refresh_own_ipv6(n2n_edge_t *eee, int *out_has_ipv6)
+{
+    n2n_sock_t new_v6;
+    int found_any = 0;
+    memset(&new_v6, 0, sizeof(new_v6));
+
+    if (eee->udp_sock6 != -1) {
+        uint16_t v6_port = eee->local_port;
+        struct sockaddr_in6 lsock;
+        socklen_t llen = sizeof(lsock);
+        if (getsockname(eee->udp_sock6, (struct sockaddr*)&lsock, &llen) == 0 && llen >= sizeof(lsock))
+            v6_port = ntohs(lsock.sin6_port);
+
+#ifndef _WIN32
+        struct ifaddrs *ifap = NULL;
+        if (getifaddrs(&ifap) == 0) {
+            struct ifaddrs *ifa;
+            for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
+                struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ifa->ifa_addr;
+                if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) ||
+                    IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr))
+                    continue;
+                found_any = 1;
+                if (!new_v6.family && (s6->sin6_addr.s6_addr[0] & 0xE0) == 0x20) {
+                    new_v6.family = AF_INET6;
+                    new_v6.port = v6_port;
+                    memcpy(new_v6.addr.v6, &s6->sin6_addr, IPV6_SIZE);
+                }
+            }
+            freeifaddrs(ifap);
+        }
+#else
+        ULONG buflen = 15000;
+        IP_ADAPTER_ADDRESSES *addrs = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
+        if (addrs && GetAdaptersAddresses(AF_INET6, 0, NULL, addrs, &buflen) == NO_ERROR) {
+            IP_ADAPTER_ADDRESSES *a;
+            for (a = addrs; a; a = a->Next) {
+                IP_ADAPTER_UNICAST_ADDRESS *ua;
+                for (ua = a->FirstUnicastAddress; ua; ua = ua->Next) {
+                    if (!ua->Address.lpSockaddr) continue;
+                    struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ua->Address.lpSockaddr;
+                    if (s6->sin6_family != AF_INET6 ||
+                        IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) ||
+                        IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr))
+                        continue;
+                    found_any = 1;
+                    if (!new_v6.family && (s6->sin6_addr.s6_addr[0] & 0xE0) == 0x20) {
+                        new_v6.family = AF_INET6;
+                        new_v6.port = v6_port;
+                        memcpy(new_v6.addr.v6, &s6->sin6_addr, IPV6_SIZE);
+                    }
+                }
+                if (new_v6.family) break;
+            }
+        }
+        if (addrs) free(addrs);
+#endif
+    }
+
+    if (out_has_ipv6)
+        *out_has_ipv6 = found_any;
+
+    int changed = (eee->own_ipv6.family != new_v6.family ||
+                   eee->own_ipv6.port != new_v6.port ||
+                   memcmp(eee->own_ipv6.addr.v6, new_v6.addr.v6, IPV6_SIZE) != 0);
+    if (changed)
+        eee->own_ipv6 = new_v6;
+    return changed;
+}
+
+/* 运行期动态检测公网 IPv6 新增/变更并自动申请/撤销 PCP 放行 */
+static void tick_ipv6_pcp_refresh(n2n_edge_t *eee, time_t now)
+{
+    if (eee->use_ws || eee->udp_sock6 == -1)
+        return;
+
+    int changed = refresh_own_ipv6(eee, NULL);
+    if (changed) {
+        n2n_sock_str_t sbuf;
+        if (eee->pcp_v6_active && eee->pcp_v6_port != 0) {
+            pcp_unmap_ipv6_async(eee->pcp_v6_addr, eee->pcp_v6_port);
+            eee->pcp_v6_active = 0;
+            eee->pcp_v6_port = 0;
+        }
+        if (eee->own_ipv6.family == AF_INET6) {
+            traceEvent(TRACE_NORMAL, "IPv6 GUA updated: %s (triggering re-register & PCP check)",
+                       sock_to_cstr(sbuf, &eee->own_ipv6));
+            eee->pcp_v6_last_try = 0;
+            eee->last_register_req = 0;
+        } else {
+            traceEvent(TRACE_NORMAL, "IPv6 GUA lost");
+            eee->pcp_v6_last_try = 0;
+        }
+    }
+
+    if (eee->own_ipv6.family == AF_INET6 && eee->own_ipv6.port > 0 && !eee->pcp_v6_active) {
+        if (eee->pcp_v6_last_try == 0 || (now - eee->pcp_v6_last_try) >= PCP_V6_RETRY_SECS) {
+            eee->pcp_v6_last_try = now;
+            if (pcp_map_ipv6(eee->own_ipv6.addr.v6, eee->own_ipv6.port, UPNP_LEASE_TIME) == UPNP_OK) {
+                eee->pcp_v6_active = 1;
+                memcpy(eee->pcp_v6_addr, eee->own_ipv6.addr.v6, IPV6_SIZE);
+                eee->pcp_v6_port = eee->own_ipv6.port;
+                traceEvent(TRACE_NORMAL, "PCP IPv6: pinhole opened for UDP port %u",
+                           (unsigned)eee->pcp_v6_port);
+            } else {
+                traceEvent(TRACE_DEBUG, "PCP IPv6: pinhole retry unsupported or failed");
+            }
+        }
+    }
+}
+
 /* Setup UDP sockets for edge */
 static int setup_sockets(n2n_edge_t *eee, int local_port) {
 #ifdef _WIN32
@@ -689,66 +805,7 @@ static int setup_sockets(n2n_edge_t *eee, int local_port) {
 
     int has_ipv4 = (eee->udp_sock != -1);
     int has_ipv6 = 0;
-    memset(&eee->own_ipv6, 0, sizeof(n2n_sock_t));
-    
-    if (eee->udp_sock6 != -1) {
-        /* Actual listening port of udp_sock6: needed as own_ipv6 port so
-         * peers can be told where our IPv6 UDP socket is running. Use
-         * getsockname since the port may be auto-assigned when local_port=0. */
-        uint16_t v6_port = (uint16_t)local_port;
-        struct sockaddr_in6 lsock;
-        socklen_t llen = sizeof(lsock);
-        if (getsockname(eee->udp_sock6, (struct sockaddr*)&lsock, &llen) == 0 && llen >= sizeof(lsock))
-            v6_port = ntohs(lsock.sin6_port);
-
-        struct ifaddrs *ifap = NULL;
-#ifndef _WIN32
-        if (getifaddrs(&ifap) == 0) {
-            struct ifaddrs *ifa;
-            for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
-                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
-                struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ifa->ifa_addr;
-                if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) ||
-                    IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr))
-                    continue;
-                has_ipv6 = 1;
-                /* Only a globally-routable GUA (2000::/3) is worth reporting:
-                 * fd00 (ULA) / site-local would mislead peers into useless probe
-                 * attempts. Pick the first GUA as our reportable IPv6. */
-                if (!eee->own_ipv6.family && (s6->sin6_addr.s6_addr[0] & 0xE0) == 0x20) {
-                    eee->own_ipv6.family = AF_INET6;
-                    eee->own_ipv6.port = v6_port;
-                    memcpy(eee->own_ipv6.addr.v6, &s6->sin6_addr, IPV6_SIZE);
-                }
-            }
-            freeifaddrs(ifap);
-        }
-#else
-        ULONG buflen = 15000;
-        IP_ADAPTER_ADDRESSES *addrs = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
-        if (addrs && GetAdaptersAddresses(AF_INET6, 0, NULL, addrs, &buflen) == NO_ERROR) {
-            IP_ADAPTER_ADDRESSES *a;
-            for (a = addrs; a; a = a->Next) {
-                IP_ADAPTER_UNICAST_ADDRESS *ua;
-                for (ua = a->FirstUnicastAddress; ua; ua = ua->Next) {
-                    struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ua->Address.lpSockaddr;
-                    if (s6->sin6_family != AF_INET6 ||
-                        IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) ||
-                        IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr))
-                        continue;
-                    has_ipv6 = 1;
-                    if (!eee->own_ipv6.family && (s6->sin6_addr.s6_addr[0] & 0xE0) == 0x20) {
-                        eee->own_ipv6.family = AF_INET6;
-                        eee->own_ipv6.port = v6_port;
-                        memcpy(eee->own_ipv6.addr.v6, &s6->sin6_addr, 16);
-                    }
-                }
-                if (has_ipv6) break;
-            }
-        }
-        if (addrs) free(addrs);
-#endif
-    }
+    refresh_own_ipv6(eee, &has_ipv6);
 
     if (has_ipv4 && has_ipv6)
         traceEvent(TRACE_NORMAL, "Edge support: IPv4+IPv6 (dual-stack)");
@@ -817,6 +874,7 @@ static void setup_upnp(n2n_edge_t *eee, int local_port) {
 
     /* 若本机具备公网 IPv6 地址，尝试通过 PCP (RFC 6887) 申请入站放行（Pinholing） */
     if (eee->own_ipv6.family == AF_INET6 && eee->own_ipv6.port > 0) {
+        eee->pcp_v6_last_try = n2n_now();
         if (pcp_map_ipv6(eee->own_ipv6.addr.v6, eee->own_ipv6.port, UPNP_LEASE_TIME) == UPNP_OK) {
             eee->pcp_v6_active = 1;
             memcpy(eee->pcp_v6_addr, eee->own_ipv6.addr.v6, IPV6_SIZE);
@@ -2319,18 +2377,17 @@ static void send_probe_ack( n2n_edge_t * eee,
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
 
-/** 发送单次候选探测（IPv4 与 IPv6 并发竞速 + 局域网真实端口顺带探测） */
-static void punch_send_candidates( n2n_edge_t * eee, struct peer_info * peer )
+/** 发送候选探测（allow_ipv4=0 时仅发 IPv6，实现 Happy Eyeballs 错峰优先 IPv6） */
+static void punch_send_candidates( n2n_edge_t * eee, struct peer_info * peer, int allow_ipv4 )
 {
     int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6 && eee->udp_sock6 != -1);
     int peer_has_ipv6 = (peer->sock6.family == AF_INET6 &&
                          !is_empty_ip_address(&peer->sock6));
-    /* IPv4 与 IPv6 并发探测，避免 IPv6 入站被防火墙拦截时阻塞 IPv4 打洞 */
     if ( we_have_ipv6 && peer_has_ipv6 ) {
         send_probe(eee, &peer->sock6, peer->mac_addr);
         send_register(eee, &peer->sock6);
     }
-    if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
+    if ( allow_ipv4 && peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
         if ( peer->has_direct_sock ) {
             birthday_send_probe_reg(eee, peer->direct_sock, &peer->sock, peer->mac_addr, 1, 1);
         } else {
@@ -2341,7 +2398,7 @@ static void punch_send_candidates( n2n_edge_t * eee, struct peer_info * peer )
 
     /* 后续轮次与退避重试中仅对同公网 IP 或同子网候选顺带探测局域网真实端口，
      * 避免给纯公网对端增加额外发包或干扰公网打洞。 */
-    if ( eee->udp_sock != -1 &&
+    if ( allow_ipv4 && eee->udp_sock != -1 &&
          peer->num_sockets >= 2 &&
          peer->sockets[1].family == AF_INET &&
          peer->sockets[1].port != 0 &&
@@ -2359,16 +2416,26 @@ static void punch_send_candidates( n2n_edge_t * eee, struct peer_info * peer )
     }
 }
 
-/** One punch round: 首组立即发送，并武装非阻塞小脉冲连发（抗偶发丢包）。 */
+/** One punch round: 双栈均可用时 IPv6 先发，100ms 后再补发 IPv4（避免 IPv4 抢跑）。 */
 static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
 {
-    punch_send_candidates(eee, peer);
+    uint64_t now_ms = edge_now_ms();
+    int dual_stack = (eee->own_ipv6.family == AF_INET6 && eee->udp_sock6 != -1 &&
+                      peer->sock6.family == AF_INET6 && !is_empty_ip_address(&peer->sock6) &&
+                      peer->sock.family == AF_INET && eee->udp_sock != -1);
+    if ( dual_stack ) {
+        punch_send_candidates(eee, peer, 0);
+        peer->punch_v4_due_ms = now_ms + PUNCH_IPV4_STAGGER_MS;
+    } else {
+        punch_send_candidates(eee, peer, 1);
+        peer->punch_v4_due_ms = 0;
+    }
     peer->punch_pulse_left = PUNCH_PULSE_EXTRA_COUNT;
-    peer->punch_pulse_next_ms = edge_now_ms() + PUNCH_PULSE_INTERVAL_MS;
+    peer->punch_pulse_next_ms = now_ms + PUNCH_PULSE_INTERVAL_MS;
     eee->has_pending_pulses = 1;
 }
 
-/** 主循环 10ms tick 驱动的非阻塞脉冲连发（绝不 sleep 阻塞主循环；常态零扫描） */
+/** 主循环 10ms tick 驱动的非阻塞脉冲连发与 IPv4 错峰补发（绝不 sleep 阻塞主循环；常态零扫描） */
 static void tick_punch_pulses( n2n_edge_t * eee, uint64_t now_ms )
 {
     if (!eee->has_pending_pulses)
@@ -2377,14 +2444,27 @@ static void tick_punch_pulses( n2n_edge_t * eee, uint64_t now_ms )
     int any_left = 0;
     struct peer_info *scan = eee->pending_peers;
     while ( scan ) {
-        if ( scan->punch_pulse_left > 0 && !scan->punch_failed ) {
-            if ( now_ms >= scan->punch_pulse_next_ms ) {
-                punch_send_candidates(eee, scan);
-                scan->punch_pulse_left--;
-                scan->punch_pulse_next_ms = now_ms + PUNCH_PULSE_INTERVAL_MS;
+        if ( !scan->punch_failed ) {
+            /* 若双栈错峰定时器到期，补发 IPv4（此时 IPv6 已领先 100ms） */
+            if ( scan->punch_v4_due_ms > 0 ) {
+                if ( now_ms >= scan->punch_v4_due_ms ) {
+                    scan->punch_v4_due_ms = 0;
+                    punch_send_candidates(eee, scan, 1);
+                } else {
+                    any_left = 1;
+                }
             }
-            if ( scan->punch_pulse_left > 0 )
-                any_left = 1;
+            if ( scan->punch_pulse_left > 0 ) {
+                if ( now_ms >= scan->punch_pulse_next_ms ) {
+                    /* 若 IPv4 仍在错峰等待期，本次脉冲仍只发 IPv6 */
+                    int allow_v4 = (scan->punch_v4_due_ms == 0);
+                    punch_send_candidates(eee, scan, allow_v4);
+                    scan->punch_pulse_left--;
+                    scan->punch_pulse_next_ms = now_ms + PUNCH_PULSE_INTERVAL_MS;
+                }
+                if ( scan->punch_pulse_left > 0 )
+                    any_left = 1;
+            }
         }
         scan = scan->next;
     }
@@ -5550,6 +5630,8 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_reset_time = 0;
     pending->punch_round = 0;
     pending->punch_round_time = 0;
+    pending->punch_pulse_left = 0;
+    pending->punch_v4_due_ms = 0;
     pending->lan_punch_start = 0;
     pending->lan_punch_done = 0;
     /* 重置上一次的局域网候选状态，防止旧状态污染后续打洞轮次 */
@@ -5575,9 +5657,10 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
             try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, &pending->sock6 );
         } else {
             try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
-            /* 双栈并发：首轮同时尝试 IPv4，防止 IPv6 入站被防火墙拦截时干等 */
+            /* 双栈错峰：首轮先发 IPv6，100ms 后由 tick_punch_pulses 补发 IPv4（避免 IPv4 抢跑） */
             if ( pending->sock.family == AF_INET && eee->udp_sock != -1 ) {
-                try_send_register( eee, 1, pending->mac_addr, &pending->sock );
+                pending->punch_v4_due_ms = edge_now_ms() + PUNCH_IPV4_STAGGER_MS;
+                eee->has_pending_pulses = 1;
             }
             if ( same_lan_net ) {
                 n2n_sock_t best_local = matched_local;
@@ -6542,6 +6625,15 @@ process_n2n_packet:
             {
                 restart_punch_for_peer( eee, pending, pi.aflags,
                                         &pi.sockets[0], &pi.sockets[1] );
+            }
+
+            /* 响应新版 supernode 协同下发的生日攻击窗口信号（经 RTT 延迟补偿双方同时启动） */
+            if ( pi.ext_magic == N2N_PEER_INFO_EXT_MAGIC &&
+                 (pi.ext_flags & N2N_PEER_INFO_EXT_BIRTHDAY) &&
+                 !direct_alive )
+            {
+                traceEvent(TRACE_INFO, "SN coordinated birthday punch signal received");
+                birthday_maybe_start(eee, pending, n2n_now());
             }
 
             PEERS_UNLOCK(eee);
@@ -9249,11 +9341,14 @@ static int run_loop(n2n_edge_t * eee )
                         (unsigned int)peer_list_size( eee->known_peers ) );
         }
 
-        if ( eee->dyn_ip_mode &&
-             (( nowTime - lastIfaceCheck ) > IFACE_UPDATE_INTERVAL ) )
+        if ( ( nowTime - lastIfaceCheck ) > IFACE_UPDATE_INTERVAL )
         {
-            traceEvent(TRACE_NORMAL, "Re-checking dynamic IP address.");
-            tuntap_get_address( &(eee->device) );
+            if ( eee->dyn_ip_mode ) {
+                traceEvent(TRACE_NORMAL, "Re-checking dynamic IP address.");
+                tuntap_get_address( &(eee->device) );
+            }
+            /* 运行期动态检测公网 IPv6 新增/变更并自动申请 PCP 入站放行 */
+            tick_ipv6_pcp_refresh(eee, nowTime);
             lastIfaceCheck = nowTime;
         }
 

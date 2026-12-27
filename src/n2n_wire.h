@@ -244,8 +244,9 @@ typedef struct n2n_REGISTER_SUPER n2n_REGISTER_SUPER_t;
 
 
 /* Capability flags for n2n_REGISTER_SUPER_ACK.sn_caps */
-#define N2N_SN_CAPS_IPV4   0x01  /* supernode has IPv4 listener */
-#define N2N_SN_CAPS_IPV6   0x02  /* supernode has IPv6 listener */
+#define N2N_SN_CAPS_IPV4      0x01  /* supernode has IPv4 listener */
+#define N2N_SN_CAPS_IPV6      0x02  /* supernode has IPv6 listener */
+#define N2N_SN_CAPS_PUNCH_EXT 0x04  /* supernode supports PEER_INFO tail ext (coordinated birthday punch) */
 
 /* Linked with n2n_register_super_ack in n2n_pc_t. Only from supernode to edge. */
 struct n2n_REGISTER_SUPER_ACK
@@ -469,6 +470,10 @@ size_t decode_PACKET( n2n_PACKET_t * pkt,
 #define N2N_AFLAGS_SAME_LAN_AS_SN  0x0008  /* peer is in same LAN as supernode, replace IP with SN's public IP */
 #define N2N_AFLAGS_RELAY           0x0010  /* this peer is the community's relay peer (mini-SN):
                                               members must register to it and use it when direct fails */
+/* PEER_INFO 尾部可选扩展（仅当 ext_magic == N2N_PEER_INFO_EXT_MAGIC 时有效，旧 Edge 自动忽略） */
+#define N2N_PEER_INFO_EXT_MAGIC      0x4E32U /* "N2" */
+#define N2N_PEER_INFO_EXT_BIRTHDAY   0x01    /* SN 协同：建议双方同步开启生日攻击窗口 */
+
 typedef struct n2n_PEER_INFO {
     uint16_t   aflags;       /* N2N_AFLAGS_LOCAL_SOCKET if sockets[1] valid, N2N_AFLAGS_IPV6_SOCKET if sock6 valid, N2N_AFLAGS_PUNCH_REQUEST if should punch, N2N_AFLAGS_SAME_LAN_AS_SN if same LAN as SN */
     n2n_mac_t  mac;
@@ -477,6 +482,9 @@ typedef struct n2n_PEER_INFO {
     char       version[8];  /* peer edge version string (optional, may be empty) */
     char       os_name[16]; /* peer OS name (optional, may be empty) */
     uint32_t   assigned_ip; /* peer's n2n virtual LAN IP address (0 if unknown) */
+    uint16_t   ext_magic;   /* 可选扩展魔数（N2N_PEER_INFO_EXT_MAGIC，0=未携带） */
+    uint8_t    ext_flags;   /* N2N_PEER_INFO_EXT_* */
+    uint8_t    ext_subtype; /* 预留（对称 NAT 子类型等） */
 } n2n_PEER_INFO_t;
 
 size_t encode_PEER_INFO( uint8_t * base, size_t * idx,

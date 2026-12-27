@@ -277,6 +277,7 @@ struct peer_info {
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
     uint8_t             punch_pulse_left;  /* 本轮剩余非阻塞脉冲连发次数 */
     uint64_t            punch_pulse_next_ms; /* 下次脉冲发送时间戳（毫秒） */
+    uint64_t            punch_v4_due_ms;   /* 双栈错峰：IPv4 补发时间戳（0=不延迟，>0=优先 IPv6 后延迟补发 IPv4） */
     time_t              birthday_last_try; /* 上次触发受控生日攻击的时间戳 */
     uint8_t             has_direct_sock;   /* 1=使用专用直连 direct_sock（生日攻击命中后接管） */
     SOCKET              direct_sock;       /* 命中后保留的单个直连 UDP socket */
@@ -326,6 +327,9 @@ struct sn_punch_pair {
     int64_t             defer_due_ms;   /* ms: due time of the pending near-side send (0 = none) */
     n2n_mac_t           defer_self;     /* pending send: recipient */
     n2n_mac_t           defer_other;    /* pending send: peer to describe */
+    uint8_t             rounds_exchanged; /* 已协同交换的打洞轮次 */
+    uint8_t             birthday_active;  /* 当前轮次是否向 near side 下发生日攻击协同标志 */
+    time_t              last_birthday_at; /* 上次下发协同生日攻击时间（180s 冷却） */
 };
 
 struct n2n_edge; /* forward declaration, defined below */
@@ -650,6 +654,7 @@ struct n2n_edge
     uint8_t             pcp_v6_active;     /* 1=已通过 PCP 为 IPv6 端口申请入站放行 */
     uint8_t             pcp_v6_addr[IPV6_SIZE];
     uint16_t            pcp_v6_port;
+    time_t              pcp_v6_last_try;   /* 上次尝试申请 IPv6 PCP 放行时间（不支持时退避 300s） */
 
     /* 受控生日攻击（默认开启，可通过 --no-birthday 关闭） */
     uint8_t             birthday_disabled; /* 1=禁用生日攻击 */

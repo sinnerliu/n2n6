@@ -862,6 +862,12 @@ size_t encode_PEER_INFO( uint8_t * base, size_t * idx,
     retval += encode_buf( base, idx, pkt->os_name, sizeof(pkt->os_name) );
     /* Append assigned_ip for backward compat; old edges ignore extra bytes */
     retval += encode_uint32( base, idx, pkt->assigned_ip );
+    /* 仅在携带扩展标志时追加 4 字节魔数扩展，普通 PEER_INFO 字节完全不变；旧 Edge 会自动忽略尾部 */
+    if ( pkt->ext_magic == N2N_PEER_INFO_EXT_MAGIC ) {
+        retval += encode_uint16( base, idx, pkt->ext_magic );
+        retval += encode_uint8( base, idx, pkt->ext_flags );
+        retval += encode_uint8( base, idx, pkt->ext_subtype );
+    }
     return retval;
 }
 
@@ -893,6 +899,19 @@ size_t decode_PEER_INFO( n2n_PEER_INFO_t * pkt,
         retval += decode_uint32( &pkt->assigned_ip, base, rem, idx );
     else
         pkt->assigned_ip = 0;
+    /* 可选 4 字节魔数扩展：旧 SN 不携带时保持为 0，非匹配魔数直接丢弃 */
+    if ( *rem >= 4 ) {
+        uint16_t em = 0;
+        uint8_t ef = 0, es = 0;
+        retval += decode_uint16( &em, base, rem, idx );
+        retval += decode_uint8( &ef, base, rem, idx );
+        retval += decode_uint8( &es, base, rem, idx );
+        if ( em == N2N_PEER_INFO_EXT_MAGIC ) {
+            pkt->ext_magic = em;
+            pkt->ext_flags = ef;
+            pkt->ext_subtype = es;
+        }
+    }
     return retval;
 }
 

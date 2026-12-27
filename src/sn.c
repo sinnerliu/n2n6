@@ -2787,8 +2787,7 @@ static void send_fc_probe_request( n2n_sn_t *sss,
 }
 
 /* Build and send a PUNCH PEER_INFO describing edge `other` to edge `self`
- * (at its recorded public address). Both the round-0 wake-up and the
- * per-round handoff use this. */
+ * (forward declaration). */
 static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
                                 const struct peer_info * self,
                                 const struct peer_info * other );
@@ -3135,12 +3134,19 @@ static int sn_pair_touch( n2n_sn_t * sss, const n2n_community_t community,
     return 1;
 }
 
+static int sn_is_cone_nat( uint8_t t )
+{
+    return ( t == N2N_NAT_FULL_CONE || t == N2N_NAT_RESTRICTED || t == N2N_NAT_PORT_RESTRICT );
+}
+
 /* Build and send a PUNCH PEER_INFO describing edge `other` to edge `self`
- * (at its recorded public address). Both the round-0 wake-up and the
- * per-round handoff use this. */
-static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
-                                const struct peer_info * self,
-                                const struct peer_info * other )
+ * (at its recorded public address). When coord_birthday=1, appends the
+ * backward-compatible 4-byte N2N_PEER_INFO_EXT_BIRTHDAY tail so both sides
+ * start their birthday-attack window simultaneously (old edges ignore it). */
+static void sn_send_punch_info_ext( n2n_sn_t * sss, const n2n_community_t community,
+                                    const struct peer_info * self,
+                                    const struct peer_info * other,
+                                    int coord_birthday )
 {
     n2n_common_t    cmn2;
     n2n_PEER_INFO_t pi;
@@ -3186,6 +3192,11 @@ static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
     pi.assigned_ip = other->assigned_ip;
     /* Carry the peer's NAT type so edge mgmt can display it */
     pi.aflags |= N2N_NAT_AFLAGS(other->nat_type);
+    if ( coord_birthday ) {
+        pi.ext_magic = N2N_PEER_INFO_EXT_MAGIC;
+        pi.ext_flags = N2N_PEER_INFO_EXT_BIRTHDAY;
+        pi.ext_subtype = 0;
+    }
 
     encode_PEER_INFO( encbuf, &encx, &cmn2, &pi );
     if ( self->sockets[0].family != 0 &&
@@ -3195,10 +3206,18 @@ static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
         socklen_t slen = (self->sockets[0].family == AF_INET6)
                        ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
         sendto( send_sock, encbuf, encx, 0, (struct sockaddr*)&dst, slen );
-        traceEvent(TRACE_DEBUG, "punch handoff %s -> %s",
+        traceEvent(TRACE_DEBUG, "punch handoff %s -> %s%s",
                    macaddr_str(src_buf, other->mac_addr),
-                   macaddr_str(dst_buf, self->mac_addr));
+                   macaddr_str(dst_buf, self->mac_addr),
+                   coord_birthday ? " [BIRTHDAY]" : "");
     }
+}
+
+static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
+                                const struct peer_info * self,
+                                const struct peer_info * other )
+{
+    sn_send_punch_info_ext( sss, community, self, other, 0 );
 }
 
 /* REGISTER_SUPER hook: when both pair edges re-registered since the last
@@ -3263,6 +3282,24 @@ static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
             struct peer_info *eb = find_peer_by_mac( sss->edges, p->edge_b );
             if ( ea && eb )
             {
+                if ( p->rounds_exchanged < 255 )
+                    p->rounds_exchanged++;
+                int coord_birthday = 0;
+                /* 常规打洞已交换 >= 4 轮（~8s）仍未直连，且恰好一端对称一端圆锥时，
+                 * 协同双方同步触发一次 8s 生日攻击窗口（冷却 180s） */
+                if ( p->rounds_exchanged >= 4 &&
+                     ( p->last_birthday_at == 0 || (now - p->last_birthday_at) >= 180 ) &&
+                     ( (ea->nat_type == N2N_NAT_SYMMETRIC && sn_is_cone_nat(eb->nat_type)) ||
+                       (eb->nat_type == N2N_NAT_SYMMETRIC && sn_is_cone_nat(ea->nat_type)) ) )
+                {
+                    coord_birthday = 1;
+                    p->last_birthday_at = now;
+                    traceEvent( TRACE_INFO, "punch coord: triggering synchronized birthday punch for %s <-> %s",
+                                macaddr_str(mac_buf_a, ea->mac_addr),
+                                macaddr_str(mac_buf_b, eb->mac_addr) );
+                }
+                p->birthday_active = coord_birthday ? 1 : 0;
+
                 if ( p->sync_armed && p->sync_delay_ms > 0 )
                 {
                     /* Far side immediately, near side after the measured half-difference. */
@@ -3277,7 +3314,7 @@ static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
                         far_peer  = ea;
                         near_peer = eb;
                     }
-                    sn_send_punch_info( sss, community, far_peer, near_peer );
+                    sn_send_punch_info_ext( sss, community, far_peer, near_peer, coord_birthday );
                     memcpy( p->defer_self,  near_peer->mac_addr, N2N_MAC_SIZE );
                     memcpy( p->defer_other, far_peer->mac_addr, N2N_MAC_SIZE );
                     p->defer_due_ms = sn_monotonic_ms() + p->sync_delay_ms;
@@ -3287,8 +3324,9 @@ static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
                 }
                 else
                 {
-                    sn_send_punch_info( sss, community, ea, eb ); /* a <- b */
-                    sn_send_punch_info( sss, community, eb, ea ); /* b <- a */
+                    sn_send_punch_info_ext( sss, community, ea, eb, coord_birthday ); /* a <- b */
+                    sn_send_punch_info_ext( sss, community, eb, ea, coord_birthday ); /* b <- a */
+                    p->birthday_active = 0;
                 }
             }
             /* First handoff: anchor the round-latency measurement. */
@@ -3315,7 +3353,8 @@ static void sn_punch_defer_tick( n2n_sn_t * sss )
             struct peer_info *self  = find_peer_by_mac( sss->edges, p->defer_self );
             struct peer_info *other = find_peer_by_mac( sss->edges, p->defer_other );
             if ( self && other )
-                sn_send_punch_info( sss, p->community, self, other );
+                sn_send_punch_info_ext( sss, p->community, self, other, p->birthday_active );
+            p->birthday_active = 0;
         }
         p = p->next;
     }
@@ -4350,7 +4389,7 @@ static int process_udp( n2n_sn_t * sss,
         }
 
         /* Fill sn_caps so edge knows this supernode's IP stack capabilities */
-        ack.sn_caps = 0;
+        ack.sn_caps = N2N_SN_CAPS_PUNCH_EXT;
         if (sss->ipv4_available) ack.sn_caps |= N2N_SN_CAPS_IPV4;
         if (sss->ipv6_available) ack.sn_caps |= N2N_SN_CAPS_IPV6;
 
