@@ -654,7 +654,8 @@ struct n2n_edge
     uint8_t             pcp_v6_active;     /* 1=已通过 PCP 为 IPv6 端口申请入站放行 */
     uint8_t             pcp_v6_addr[IPV6_SIZE];
     uint16_t            pcp_v6_port;
-    time_t              pcp_v6_last_try;   /* 上次尝试申请 IPv6 PCP 放行时间（不支持时退避 300s） */
+    uint8_t             pcp_v6_fails;      /* 连续失败次数（用于 300s -> 1800s -> 3600s 指数退避） */
+    time_t              pcp_v6_last_try;   /* 上次尝试申请 IPv6 PCP 放行时间 */
 
     /* 受控生日攻击（默认开启，可通过 --no-birthday 关闭） */
     uint8_t             birthday_disabled; /* 1=禁用生日攻击 */

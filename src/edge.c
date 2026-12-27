@@ -420,6 +420,7 @@ static int edge_init(n2n_edge_t * eee)
     eee->pcp_v6_active = 0;
     memset(eee->pcp_v6_addr, 0, sizeof(eee->pcp_v6_addr));
     eee->pcp_v6_port = 0;
+    eee->pcp_v6_fails = 0;
     eee->pcp_v6_last_try = 0;
     eee->birthday_disabled = 0;
     eee->has_any_direct_sock = 0;
@@ -650,6 +651,7 @@ static int refresh_own_ipv6(n2n_edge_t *eee, int *out_has_ipv6)
             struct ifaddrs *ifa;
             for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
                 if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
+                if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
                 struct sockaddr_in6 *s6 = (struct sockaddr_in6*)ifa->ifa_addr;
                 if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) ||
                     IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr))
@@ -669,6 +671,10 @@ static int refresh_own_ipv6(n2n_edge_t *eee, int *out_has_ipv6)
         if (addrs && GetAdaptersAddresses(AF_INET6, 0, NULL, addrs, &buflen) == NO_ERROR) {
             IP_ADAPTER_ADDRESSES *a;
             for (a = addrs; a; a = a->Next) {
+                if (a->OperStatus != IfOperStatusUp ||
+                    a->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+                    a->IfType == IF_TYPE_TUNNEL)
+                    continue;
                 IP_ADAPTER_UNICAST_ADDRESS *ua;
                 for (ua = a->FirstUnicastAddress; ua; ua = ua->Next) {
                     if (!ua->Address.lpSockaddr) continue;
@@ -719,25 +725,34 @@ static void tick_ipv6_pcp_refresh(n2n_edge_t *eee, time_t now)
         if (eee->own_ipv6.family == AF_INET6) {
             traceEvent(TRACE_NORMAL, "IPv6 GUA updated: %s (triggering re-register & PCP check)",
                        sock_to_cstr(sbuf, &eee->own_ipv6));
+            eee->pcp_v6_fails = 0;
             eee->pcp_v6_last_try = 0;
             eee->last_register_req = 0;
         } else {
             traceEvent(TRACE_NORMAL, "IPv6 GUA lost");
+            eee->pcp_v6_fails = 0;
             eee->pcp_v6_last_try = 0;
         }
     }
 
     if (eee->own_ipv6.family == AF_INET6 && eee->own_ipv6.port > 0 && !eee->pcp_v6_active) {
-        if (eee->pcp_v6_last_try == 0 || (now - eee->pcp_v6_last_try) >= PCP_V6_RETRY_SECS) {
+        /* 指数退避：300s -> 1800s -> 3600s，避免在不支持 PCP 的网络上反复触发主循环超时抖动 */
+        time_t retry_gap = (eee->pcp_v6_fails == 0) ? PCP_V6_RETRY_SECS :
+                           (eee->pcp_v6_fails == 1) ? 1800 : 3600;
+        if (eee->pcp_v6_last_try == 0 || (now - eee->pcp_v6_last_try) >= retry_gap) {
             eee->pcp_v6_last_try = now;
             if (pcp_map_ipv6(eee->own_ipv6.addr.v6, eee->own_ipv6.port, UPNP_LEASE_TIME) == UPNP_OK) {
                 eee->pcp_v6_active = 1;
+                eee->pcp_v6_fails = 0;
                 memcpy(eee->pcp_v6_addr, eee->own_ipv6.addr.v6, IPV6_SIZE);
                 eee->pcp_v6_port = eee->own_ipv6.port;
                 traceEvent(TRACE_NORMAL, "PCP IPv6: pinhole opened for UDP port %u",
                            (unsigned)eee->pcp_v6_port);
             } else {
-                traceEvent(TRACE_DEBUG, "PCP IPv6: pinhole retry unsupported or failed");
+                if (eee->pcp_v6_fails < 255)
+                    eee->pcp_v6_fails++;
+                traceEvent(TRACE_DEBUG, "PCP IPv6: pinhole retry unsupported or failed (fails=%u)",
+                           (unsigned)eee->pcp_v6_fails);
             }
         }
     }
@@ -877,12 +892,14 @@ static void setup_upnp(n2n_edge_t *eee, int local_port) {
         eee->pcp_v6_last_try = n2n_now();
         if (pcp_map_ipv6(eee->own_ipv6.addr.v6, eee->own_ipv6.port, UPNP_LEASE_TIME) == UPNP_OK) {
             eee->pcp_v6_active = 1;
+            eee->pcp_v6_fails = 0;
             memcpy(eee->pcp_v6_addr, eee->own_ipv6.addr.v6, IPV6_SIZE);
             eee->pcp_v6_port = eee->own_ipv6.port;
             traceEvent(TRACE_NORMAL, "PCP IPv6: pinhole opened for UDP port %u",
                        (unsigned)eee->pcp_v6_port);
         } else {
             eee->pcp_v6_active = 0;
+            eee->pcp_v6_fails = 1;
             traceEvent(TRACE_INFO, "PCP IPv6: pinhole unsupported or failed (ignored)");
         }
     }

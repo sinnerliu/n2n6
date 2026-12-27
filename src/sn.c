@@ -3298,8 +3298,6 @@ static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
                                 macaddr_str(mac_buf_a, ea->mac_addr),
                                 macaddr_str(mac_buf_b, eb->mac_addr) );
                 }
-                p->birthday_active = coord_birthday ? 1 : 0;
-
                 if ( p->sync_armed && p->sync_delay_ms > 0 )
                 {
                     /* Far side immediately, near side after the measured half-difference. */
@@ -3317,6 +3315,9 @@ static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
                     sn_send_punch_info_ext( sss, community, far_peer, near_peer, coord_birthday );
                     memcpy( p->defer_self,  near_peer->mac_addr, N2N_MAC_SIZE );
                     memcpy( p->defer_other, far_peer->mac_addr, N2N_MAC_SIZE );
+                    /* 若上一笔尚未发出的延迟包已带 BIRTHDAY 标志，避免被本轮普通包覆盖丢失 */
+                    if ( p->defer_due_ms == 0 || coord_birthday )
+                        p->birthday_active = coord_birthday ? 1 : 0;
                     p->defer_due_ms = sn_monotonic_ms() + p->sync_delay_ms;
                     traceEvent( TRACE_DEBUG, "punch sync: defer handoff to %s by %lld ms",
                                 macaddr_str(mac_buf_b, near_peer->mac_addr),
@@ -3326,7 +3327,8 @@ static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
                 {
                     sn_send_punch_info_ext( sss, community, ea, eb, coord_birthday ); /* a <- b */
                     sn_send_punch_info_ext( sss, community, eb, ea, coord_birthday ); /* b <- a */
-                    p->birthday_active = 0;
+                    if ( p->defer_due_ms == 0 )
+                        p->birthday_active = 0;
                 }
             }
             /* First handoff: anchor the round-latency measurement. */
