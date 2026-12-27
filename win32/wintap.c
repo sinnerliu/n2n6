@@ -728,8 +728,14 @@ int tuntap_restart( tuntap_dev* device ) {
     device->write_thread = CreateThread(NULL, 0, tuntap_write_thread, (void*)device, 0, NULL);
     if (!device->write_event || !device->write_thread) {
         device->write_thread_running = false;
-        if (device->write_event) CloseHandle(device->write_event);
-        if (device->write_thread) CloseHandle(device->write_thread);
+        if (device->write_event) {
+            CloseHandle(device->write_event);
+            device->write_event = NULL;
+        }
+        if (device->write_thread) {
+            CloseHandle(device->write_thread);
+            device->write_thread = NULL;
+        }
         traceEvent(TRACE_ERROR, "Failed to re-create TAP write thread!");
         return -1;
     }

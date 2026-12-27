@@ -563,8 +563,57 @@ static int setup_encryption(n2n_edge_t *eee, int encrypt_mode, const char *encry
 
 /* ************************************** */
 
+#ifdef __linux__
+#define EDGE_RECVMMSG_VLEN 16
+typedef struct {
+    int inited;
+    int idx;
+    int cnt;
+    struct mmsghdr msgs[EDGE_RECVMMSG_VLEN];
+    struct iovec iovecs[EDGE_RECVMMSG_VLEN];
+    uint8_t bufs[EDGE_RECVMMSG_VLEN][BYPASS_PKT_BUF_SIZE];
+    struct sockaddr_in6 senders[EDGE_RECVMMSG_VLEN];
+} edge_rx_batch_t;
+static edge_rx_batch_t g_rx_batches[2];
+
+static inline int edge_rx_batch_has_pending(const n2n_edge_t *eee, SOCKET fd)
+{
+    int slot = (fd == eee->udp_sock6) ? 1 : 0;
+    return (g_rx_batches[slot].idx < g_rx_batches[slot].cnt);
+}
+
+static inline void edge_rx_batch_reset(void)
+{
+    g_rx_batches[0].idx = 0;
+    g_rx_batches[0].cnt = 0;
+    g_rx_batches[1].idx = 0;
+    g_rx_batches[1].cnt = 0;
+}
+#endif
+
 /* Setup UDP sockets for edge */
 static int setup_sockets(n2n_edge_t *eee, int local_port) {
+#ifdef _WIN32
+    /* 在覆盖或重建 UDP 套接字前，先解绑并关闭旧的 WSA 事件句柄，避免传新套接字或 -1 */
+    if (eee->device.udp_sock_event) {
+        if (eee->udp_sock != -1)
+            WSAEventSelect(eee->udp_sock, NULL, 0);
+        CloseHandle(eee->device.udp_sock_event);
+        eee->device.udp_sock_event = NULL;
+    }
+    if (eee->device.udp_sock6_event) {
+        if (eee->udp_sock6 != -1)
+            WSAEventSelect(eee->udp_sock6, NULL, 0);
+        CloseHandle(eee->device.udp_sock6_event);
+        eee->device.udp_sock6_event = NULL;
+    }
+#endif
+
+#ifdef __linux__
+    /* 重建套接字时清空 recvmmsg 静态缓存，防止旧套接字残留尾包被新套接字误处理 */
+    edge_rx_batch_reset();
+#endif
+
     eee->udp_sock = open_socket(local_port, 1 /*bind ANY*/);
     if (eee->udp_sock == -1) {
         traceEvent(TRACE_ERROR, "Failed to bind main UDP port %u", (signed int)local_port);
@@ -574,14 +623,7 @@ static int setup_sockets(n2n_edge_t *eee, int local_port) {
     eee->udp_sock6 = open_socket6(local_port, 1 /*bind ANY*/);
 
 #ifdef _WIN32
-    /* Bind a WSA event per UDP socket so the main loop can WaitForMultipleObjects()
-     * on them; the event fires for FD_READ | FD_CLOSE, drained via select(0).
-     * Close the previous event handle before re-binding (supernode reconnect). */
-    if (eee->device.udp_sock_event) {
-        WSAEventSelect(eee->udp_sock, NULL, 0);
-        CloseHandle(eee->device.udp_sock_event);
-        eee->device.udp_sock_event = NULL;
-    }
+    /* 为 UDP 套接字绑定 WSA 事件，主循环通过 WaitForMultipleObjects 等待并用 WSAEnumNetworkEvents 复位 */
     eee->device.udp_sock_event = WSACreateEvent();
     if (!eee->device.udp_sock_event ||
         WSAEventSelect(eee->udp_sock, eee->device.udp_sock_event,
@@ -594,11 +636,6 @@ static int setup_sockets(n2n_edge_t *eee, int local_port) {
         }
     }
 
-    if (eee->device.udp_sock6_event) {
-        WSAEventSelect(eee->udp_sock6, NULL, 0);
-        CloseHandle(eee->device.udp_sock6_event);
-        eee->device.udp_sock6_event = NULL;
-    }
     if (eee->udp_sock6 != -1) {
         eee->device.udp_sock6_event = WSACreateEvent();
         if (!eee->device.udp_sock6_event ||
@@ -4919,26 +4956,6 @@ static void send_gaming_arp_probe (n2n_edge_t *eee, uint32_t assigned_ip)
                (assigned_ip>>24)&0xFF, (assigned_ip>>16)&0xFF,
                (assigned_ip>>8)&0xFF, assigned_ip&0xFF);
 }
-
-#ifdef __linux__
-#define EDGE_RECVMMSG_VLEN 16
-typedef struct {
-    int inited;
-    int idx;
-    int cnt;
-    struct mmsghdr msgs[EDGE_RECVMMSG_VLEN];
-    struct iovec iovecs[EDGE_RECVMMSG_VLEN];
-    uint8_t bufs[EDGE_RECVMMSG_VLEN][BYPASS_PKT_BUF_SIZE];
-    struct sockaddr_in6 senders[EDGE_RECVMMSG_VLEN];
-} edge_rx_batch_t;
-static edge_rx_batch_t g_rx_batches[2];
-
-static inline int edge_rx_batch_has_pending(const n2n_edge_t *eee, SOCKET fd)
-{
-    int slot = (fd == eee->udp_sock6) ? 1 : 0;
-    return (g_rx_batches[slot].idx < g_rx_batches[slot].cnt);
-}
-#endif
 
 /** Read a datagram from the main UDP socket to the internet.
  *  @return 1 if a packet was read (caller should try to read more),
