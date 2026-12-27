@@ -419,6 +419,8 @@ static int edge_init(n2n_edge_t * eee)
     memset(eee->pcp_v6_addr, 0, sizeof(eee->pcp_v6_addr));
     eee->pcp_v6_port = 0;
     eee->birthday_disabled = 0;
+    eee->has_any_direct_sock = 0;
+    eee->has_pending_pulses = 0;
     memset(&eee->birthday, 0, sizeof(eee->birthday));
 #ifdef _WIN32
     InitializeCriticalSection(&eee->peers_lock);
@@ -1082,14 +1084,20 @@ static void birthday_poll_direct_socks( n2n_edge_t * eee )
     n2n_mac_t macs[MAX_DIRECT_POLL];
     SOCKET fds[MAX_DIRECT_POLL];
     int n = 0;
-    uint8_t buf[BYPASS_PKT_BUF_SIZE];
+    static uint8_t buf[BYPASS_PKT_BUF_SIZE]; /* 静态缓冲，降低嵌入式小线程栈压力 */
 
     n = birthday_collect_direct_socks(eee->known_peers, macs, fds, n, MAX_DIRECT_POLL);
     n = birthday_collect_direct_socks(eee->pending_peers, macs, fds, n, MAX_DIRECT_POLL);
 
+    if (n == 0) {
+        /* 已无任何 direct_sock，清除脏标志恢复零开销 */
+        eee->has_any_direct_sock = 0;
+        return;
+    }
+
     for (int k = 0; k < n; k++) {
         SOCKET dfd = fds[k];
-        for (int _di = 0; _di < 64; _di++) {
+        for (int _di = 0; _di < 128; _di++) {
             struct sockaddr_in sa;
             socklen_t sl = sizeof(sa);
             ssize_t rlen = recvfrom(dfd, (char*)buf, sizeof(buf),
@@ -1122,8 +1130,13 @@ static void birthday_poll_direct_socks( n2n_edge_t * eee )
 /** 主循环 10ms tick 驱动生日攻击发包与临时/直连 socket 轮询（绕开 Windows FD_SETSIZE=64 与 Linux recvmmsg 槽位） */
 static void birthday_tick( n2n_edge_t * eee, uint64_t now_ms )
 {
+    /* 常态无生日攻击且无 direct_sock 时直接返回，零加锁、零链表扫描 */
+    if (!eee->has_any_direct_sock && !eee->birthday.active)
+        return;
+
     PEERS_LOCK(eee);
-    birthday_poll_direct_socks(eee);
+    if (eee->has_any_direct_sock)
+        birthday_poll_direct_socks(eee);
 
     if (!eee->birthday.active) {
         PEERS_UNLOCK(eee);
@@ -1177,7 +1190,7 @@ static void birthday_tick( n2n_edge_t * eee, uint64_t now_ms )
     }
 
     if (eee->birthday.is_sym_side) {
-        uint8_t buf[BYPASS_PKT_BUF_SIZE];
+        static uint8_t buf[BYPASS_PKT_BUF_SIZE]; /* 静态缓冲，降低嵌入式小线程栈压力 */
         for (int i = 0; i < eee->birthday.sock_count; i++) {
             SOCKET s = eee->birthday.socks[i];
             if (s == (SOCKET)-1)
@@ -1217,6 +1230,8 @@ static void birthday_tick( n2n_edge_t * eee, uint64_t now_ms )
                     closesocket(p->direct_sock);
                 p->has_direct_sock = 1;
                 p->direct_sock = s;
+                eee->has_any_direct_sock = 1;
+                eee->cached_dst_valid = 0;
                 birthday_send_probe_reg(eee, s, &sender, tmac, 1, 1);
                 MACSTR_TMP(mac_tmp);
                 n2n_sock_str_t sbuf;
@@ -2350,21 +2365,31 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     punch_send_candidates(eee, peer);
     peer->punch_pulse_left = PUNCH_PULSE_EXTRA_COUNT;
     peer->punch_pulse_next_ms = edge_now_ms() + PUNCH_PULSE_INTERVAL_MS;
+    eee->has_pending_pulses = 1;
 }
 
-/** 主循环 10ms tick 驱动的非阻塞脉冲连发（绝不 sleep 阻塞主循环） */
+/** 主循环 10ms tick 驱动的非阻塞脉冲连发（绝不 sleep 阻塞主循环；常态零扫描） */
 static void tick_punch_pulses( n2n_edge_t * eee, uint64_t now_ms )
 {
+    if (!eee->has_pending_pulses)
+        return;
+
+    int any_left = 0;
     struct peer_info *scan = eee->pending_peers;
     while ( scan ) {
-        if ( scan->punch_pulse_left > 0 && !scan->punch_failed &&
-             now_ms >= scan->punch_pulse_next_ms ) {
-            punch_send_candidates(eee, scan);
-            scan->punch_pulse_left--;
-            scan->punch_pulse_next_ms = now_ms + PUNCH_PULSE_INTERVAL_MS;
+        if ( scan->punch_pulse_left > 0 && !scan->punch_failed ) {
+            if ( now_ms >= scan->punch_pulse_next_ms ) {
+                punch_send_candidates(eee, scan);
+                scan->punch_pulse_left--;
+                scan->punch_pulse_next_ms = now_ms + PUNCH_PULSE_INTERVAL_MS;
+            }
+            if ( scan->punch_pulse_left > 0 )
+                any_left = 1;
         }
         scan = scan->next;
     }
+    if (!any_left)
+        eee->has_pending_pulses = 0;
 }
 
 /** Start hole-punch for a peer: arm the 5 rounds x 2s punch loop. */
@@ -3056,8 +3081,11 @@ void set_peer_operational( n2n_edge_t * eee,
             memcpy(&scan->last_p2p_log_addr, peer, sizeof(n2n_sock_t));
         }
 
-        /* Send REGISTER back to confirm our new address to the peer */
-        send_register( eee, peer );
+        /* Send REGISTER back to confirm our new address to the peer (keep direct_sock on sym side) */
+        if (scan->has_direct_sock && peer->family == AF_INET)
+            birthday_send_probe_reg( eee, scan->direct_sock, peer, scan->mac_addr, 0, 1 );
+        else
+            send_register( eee, peer );
 
         /* Send unicast gratuitous ARP Reply to the newly established peer so it
          * updates its ARP table with our MAC immediately (no waiting for ARP request). */
@@ -3140,6 +3168,26 @@ void set_peer_operational( n2n_edge_t * eee,
 
                 /* 补发 REGISTER 确认新的 IPv6 地址 */
                 send_register( eee, peer );
+            } else if (new_is_ipv4 && scan->direct_seen == 0) {
+                /* 节点曾在 known_peers 中掉线回退中继（direct_seen==0），重打洞收到 IPv4 REGISTER_ACK 后立即恢复直连 */
+                scan->sock = *peer;
+                scan->display_sock4 = *peer;
+                memset(&scan->sock6, 0, sizeof(n2n_sock_t));
+                scan->last_seen = now;
+                scan->direct_seen = now;
+                scan->p2p_est_time = now;
+                scan->punch_start_time = 0;
+                scan->punch_failed = 0;
+                eee->cached_dst_valid = 0;
+
+                traceEvent( TRACE_NORMAL, "P2P re-established (IPv4) with %s at %s",
+                            PEER_ID(mac_buf, scan),
+                            sock_to_cstr( sockbuf, peer ) );
+
+                if (scan->has_direct_sock)
+                    birthday_send_probe_reg( eee, scan->direct_sock, peer, scan->mac_addr, 0, 1 );
+                else
+                    send_register( eee, peer );
             } else {
                 /* 已处于直连活跃期、切换冷却期或同协议栈，忽略冗余 REGISTER_ACK */
                 traceEvent( TRACE_DEBUG, "Ignoring duplicate REGISTER_ACK for %s (already operational via %s)",
@@ -8650,6 +8698,31 @@ static int run_loop(n2n_edge_t * eee )
             FD_SET(eee->udp_sock6, &socket_mask);
             max_sock = max(max_sock, (int) eee->udp_sock6);
         }
+#ifndef _WIN32
+        /* Linux 下将少量已接管的专用 direct_sock 纳入 select()，避免每包等待 10ms tick；
+         * 临时 64 个生日攻击打洞 socket 绝不入 select。 */
+        if (eee->has_any_direct_sock) {
+            int dcnt = 0;
+            struct peer_info *ds = eee->known_peers;
+            while (ds && dcnt < 4) {
+                if (ds->has_direct_sock && ds->direct_sock >= 0 && ds->direct_sock < FD_SETSIZE) {
+                    FD_SET(ds->direct_sock, &socket_mask);
+                    max_sock = max(max_sock, (int)ds->direct_sock);
+                    dcnt++;
+                }
+                ds = ds->next;
+            }
+            ds = eee->pending_peers;
+            while (ds && dcnt < 4) {
+                if (ds->has_direct_sock && ds->direct_sock >= 0 && ds->direct_sock < FD_SETSIZE) {
+                    FD_SET(ds->direct_sock, &socket_mask);
+                    max_sock = max(max_sock, (int)ds->direct_sock);
+                    dcnt++;
+                }
+                ds = ds->next;
+            }
+        }
+#endif
         if (eee->mgmt_sock != -1) {
             FD_SET(eee->mgmt_sock, &socket_mask);
             max_sock = max(max_sock, (int) eee->mgmt_sock);

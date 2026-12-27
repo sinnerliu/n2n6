@@ -653,6 +653,8 @@ struct n2n_edge
 
     /* 受控生日攻击（默认开启，可通过 --no-birthday 关闭） */
     uint8_t             birthday_disabled; /* 1=禁用生日攻击 */
+    uint8_t             has_any_direct_sock;/* 惰性脏标志：1=可能存在 direct_sock，0=跳过 100Hz 扫描 */
+    uint8_t             has_pending_pulses; /* 惰性脏标志：1=可能存在脉冲补发，0=跳过 100Hz 扫描 */
     n2n_birthday_ctx_t  birthday;
 
     time_t              last_resolve_check;
