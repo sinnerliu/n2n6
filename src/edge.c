@@ -1451,15 +1451,31 @@ static ssize_t sendto_sock_reliable( SOCKET fd, const void * buf, size_t len,
 #endif
         if (!is_wouldblock || attempt == max_retry) {
 #ifdef _WIN32
-            int werr2 = WSAGetLastError();
-            traceEvent( TRACE_WARNING,
-                        "sendto_reliable: failed to %s after %d/%d attempts (err=%d)",
-                        sock_to_cstr(sockbuf, dest), attempt, max_retry, werr2 );
+            int werr2 = werr;
+            if (werr2 == WSAENETUNREACH || werr2 == WSAEHOSTUNREACH ||
+                werr2 == WSAEADDRNOTAVAIL || werr2 == WSAEAFNOSUPPORT) {
+                /* 本机无对应协议栈路由（如无 IPv6）属正常情况，降级为 DEBUG 避免刷屏 */
+                traceEvent( TRACE_DEBUG,
+                            "sendto_reliable: unreachable %s (err=%d)",
+                            sock_to_cstr(sockbuf, dest), werr2 );
+            } else {
+                traceEvent( TRACE_WARNING,
+                            "sendto_reliable: failed to %s after %d/%d attempts (err=%d)",
+                            sock_to_cstr(sockbuf, dest), attempt, max_retry, werr2 );
+            }
 #else
-            traceEvent( TRACE_WARNING,
-                        "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
-                        sock_to_cstr(sockbuf, dest), attempt, max_retry,
-                        errno, strerror(errno) );
+            if (errno == ENETUNREACH || errno == EHOSTUNREACH ||
+                errno == EADDRNOTAVAIL || errno == EAFNOSUPPORT) {
+                /* 本机无对应协议栈路由（如无 IPv6）属正常情况，降级为 DEBUG 避免刷屏 */
+                traceEvent( TRACE_DEBUG,
+                            "sendto_reliable: unreachable %s (%d: %s)",
+                            sock_to_cstr(sockbuf, dest), errno, strerror(errno) );
+            } else {
+                traceEvent( TRACE_WARNING,
+                            "sendto_reliable: failed to %s after %d/%d attempts (%d: %s)",
+                            sock_to_cstr(sockbuf, dest), attempt, max_retry,
+                            errno, strerror(errno) );
+            }
 #endif
             return -1;
         }
@@ -2110,7 +2126,10 @@ static void send_register_super( n2n_edge_t * eee,
     if (cookie_mode == 0 && !eee->use_ws && eee->supernode_alt.family != 0 && eee->supernode_alt.family != supernode->family) {
         SOCKET alt_sock = (eee->supernode_alt.family == AF_INET6) ? eee->udp_sock6 : eee->udp_sock;
         if (alt_sock != -1) {
-            traceEvent(TRACE_INFO, "send REGISTER_SUPER (alt) to %s",
+            /* 若备用通道是 IPv6 但本机未检测到公网 IPv6 地址，仅输出 DEBUG 级日志避免刷屏 */
+            int alt_log_lvl = (eee->supernode_alt.family == AF_INET6 &&
+                               eee->own_ipv6.family != AF_INET6) ? TRACE_DEBUG : TRACE_INFO;
+            traceEvent(alt_log_lvl, "send REGISTER_SUPER (alt) to %s",
                        sn_is_ack_brother( eee, eee->sn_idx )
                        ? eee->sn_bak_masked
                        : sock_to_cstr(sockbuf, &eee->supernode_alt));
