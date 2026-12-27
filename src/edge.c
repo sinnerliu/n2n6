@@ -930,6 +930,7 @@ static void birthday_send_probe_reg( n2n_edge_t * eee, SOCKET sock,
         memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
         memcpy(reg.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
         memcpy(reg.dstMac, dstMac, N2N_MAC_SIZE);
+        random_bytes(NULL, reg.cookie, N2N_COOKIE_SIZE);
         encode_REGISTER(pktbuf, &idx, &cmn, &reg);
         sendto_sock(sock, pktbuf, idx, dst);
     }
@@ -2315,8 +2316,12 @@ static void punch_send_candidates( n2n_edge_t * eee, struct peer_info * peer )
         send_register(eee, &peer->sock6);
     }
     if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
-        send_probe(eee, &peer->sock, peer->mac_addr);
-        send_register(eee, &peer->sock);
+        if ( peer->has_direct_sock ) {
+            birthday_send_probe_reg(eee, peer->direct_sock, &peer->sock, peer->mac_addr, 1, 1);
+        } else {
+            send_probe(eee, &peer->sock, peer->mac_addr);
+            send_register(eee, &peer->sock);
+        }
     }
 
     /* 后续轮次与退避重试中仅对同公网 IP 或同子网候选顺带探测局域网真实端口，
@@ -2479,6 +2484,12 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
+                /* 若上一轮在 pending_peers 命中过 direct_sock 但未完成握手升入 known_peers，
+                 * 先释放该半死套接字，允许新一轮重新触发打洞/生日攻击 */
+                if (scan->has_direct_sock) {
+                    closesocket(scan->direct_sock);
+                    scan->has_direct_sock = 0;
+                }
                 /* 常规打洞已失败至少 1 轮，且满足一端对称一端圆锥时，尝试升级为受控生日攻击 */
                 birthday_maybe_start(eee, scan, now);
                 traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u, backoff %ds)",
@@ -6019,8 +6030,13 @@ process_n2n_packet:
                             send_register(eee, &lan_mapped);
                         }
                     } else {
-                        /* 非同公网 IP：公网打洞路径保持原样立即执行 */
-                        try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
+                        /* 非同公网 IP：若从专用 direct_sock 收到 REGISTER，直接沿用该 fd 回发，
+                         * 避免主 udp_sock 在对称 NAT 上分配新随机端口破坏刚建立的映射 */
+                        if (is_dedicated_direct_fd(eee, fd) && orig_sender && orig_sender->family == AF_INET) {
+                            birthday_send_probe_reg(eee, fd, orig_sender, reg.srcMac, 0, 1);
+                        } else {
+                            try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
+                        }
                         if ( same_lan_net ) {
                             /* 同子网但不同公网 IP：仅额外并发顺带探测一次局域网真实端口 */
                             n2n_sock_t best_local = matched_local;
@@ -6047,7 +6063,10 @@ process_n2n_packet:
                             *expected_sock = *orig_sender;
                             scan->sockets[0] = *orig_sender;
                             scan->last_seen = n2n_now();
-                            send_register(eee, orig_sender);
+                            if (is_dedicated_direct_fd(eee, fd) && orig_sender->family == AF_INET)
+                                birthday_send_probe_reg(eee, fd, orig_sender, reg.srcMac, 0, 1);
+                            else
+                                send_register(eee, orig_sender);
                         } else {
                             scan->last_seen = n2n_now();
                         }
