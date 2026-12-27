@@ -50,6 +50,7 @@ typedef int socklen_t;
 #  include <sys/select.h>
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
+#  include <net/if.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
 #  include <netdb.h>
@@ -1121,10 +1122,12 @@ int upnp_renew_port(uint16_t internal_port, uint16_t external_port)
 /* IPv6 PCP 放行（Pinholing, RFC 6887）                                */
 /* ------------------------------------------------------------------ */
 
-static int get_default_gateway_v6(struct in6_addr *gw_addr)
+static int get_default_gateway_v6(struct in6_addr *gw_addr, uint32_t *scope_id)
 {
+    if (scope_id)
+        *scope_id = 0;
 #ifdef _WIN32
-    /* Windows Vista+ 使用 GetBestRoute2 查询默认 IPv6 网关 */
+    /* Windows Vista+ 使用 GetBestRoute2 查询默认 IPv6 网关及其网卡索引（Link-Local 必选 scope_id） */
     SOCKADDR_INET dst, best_src;
     MIB_IPFORWARD_ROW2 row;
     memset(&dst, 0, sizeof(dst));
@@ -1140,6 +1143,8 @@ static int get_default_gateway_v6(struct in6_addr *gw_addr)
     if (IN6_IS_ADDR_UNSPECIFIED(&row.NextHop.Ipv6.sin6_addr))
         return -1;
     *gw_addr = row.NextHop.Ipv6.sin6_addr;
+    if (scope_id)
+        *scope_id = (uint32_t)row.InterfaceIndex;
     return 0;
 
 #elif defined(__linux__)
@@ -1171,6 +1176,8 @@ static int get_default_gateway_v6(struct in6_addr *gw_addr)
             }
             if (ok) {
                 *gw_addr = cand;
+                if (scope_id)
+                    *scope_id = (uint32_t)if_nametoindex(iface);
                 best_metric = metric;
                 found = 0;
             }
@@ -1180,6 +1187,7 @@ static int get_default_gateway_v6(struct in6_addr *gw_addr)
     return found;
 #else
     (void)gw_addr;
+    (void)scope_id;
     return -1;
 #endif
 }
@@ -1192,7 +1200,8 @@ static int pcp_map_ipv6_internal(const uint8_t client_ipv6[16],
         return UPNP_ERR_NOTFOUND;
 
     struct in6_addr gw6;
-    if (get_default_gateway_v6(&gw6) != 0)
+    uint32_t gw_scope = 0;
+    if (get_default_gateway_v6(&gw6, &gw_scope) != 0)
         return UPNP_ERR_NOTFOUND;
 
     int sock = (int)socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
@@ -1213,6 +1222,9 @@ static int pcp_map_ipv6_internal(const uint8_t client_ipv6[16],
     addr.sin6_family = AF_INET6;
     addr.sin6_addr   = gw6;
     addr.sin6_port   = htons(PCP_PORT);
+    /* 家庭路由器 IPv6 默认网关多为 fe80:: 链路本地地址，必须设置 sin6_scope_id */
+    if (IN6_IS_ADDR_LINKLOCAL(&gw6) && gw_scope != 0)
+        addr.sin6_scope_id = gw_scope;
 
     pcp_req_hdr_t hdr;
     pcp_map_req_t map;

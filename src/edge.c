@@ -3160,6 +3160,7 @@ void set_peer_operational( n2n_edge_t * eee,
         scan->p2p_est_time = scan->direct_seen;
         scan->punch_start_time = 0;
         scan->punch_failed = 0;
+        eee->cached_dst_valid = 0;
 
         if (memcmp(scan->mac_addr, scan->last_p2p_log_mac, N2N_MAC_SIZE) ||
             memcmp(peer, &scan->last_p2p_log_addr, sizeof(n2n_sock_t))) {
@@ -3238,6 +3239,7 @@ void set_peer_operational( n2n_edge_t * eee,
                     scan->direct_seen = now;
                     scan->p2p_est_time = now;
                     scan->last_proto_switch = now;
+                    eee->cached_dst_valid = 0;
 
                     traceEvent( TRACE_NORMAL, "P2P fallback to IPv4 for %s at %s (was IPv6)",
                                 PEER_ID(mac_buf, scan),
@@ -3258,6 +3260,7 @@ void set_peer_operational( n2n_edge_t * eee,
                 scan->direct_seen = now;
                 scan->p2p_est_time = now;
                 scan->last_proto_switch = now;
+                eee->cached_dst_valid = 0;
 
                 traceEvent( TRACE_NORMAL, "P2P switched to IPv6 for %s at %s",
                             PEER_ID(mac_buf, scan),
@@ -6211,6 +6214,7 @@ process_n2n_packet:
                             *expected_sock = *orig_sender;
                             scan->sockets[0] = *orig_sender;
                             scan->last_seen = n2n_now();
+                            eee->cached_dst_valid = 0;
                             if (is_dedicated_direct_fd(eee, fd) && orig_sender->family == AF_INET)
                                 birthday_send_probe_reg(eee, fd, orig_sender, reg.srcMac, 0, 1);
                             else
