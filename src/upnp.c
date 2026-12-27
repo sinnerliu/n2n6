@@ -22,10 +22,17 @@
 #include <time.h>
 
 #ifdef _WIN32
+#  ifndef _WIN32_WINNT
+#    define _WIN32_WINNT 0x0600
+#  elif _WIN32_WINNT < 0x0600
+#    undef _WIN32_WINNT
+#    define _WIN32_WINNT 0x0600
+#  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  include <mswsock.h>
 #  include <iphlpapi.h>
+#  include <netioapi.h>
 #  include <process.h> /* _beginthreadex */
 #  pragma comment(lib, "iphlpapi.lib")
 #  pragma comment(lib, "ws2_32.lib")
@@ -1100,4 +1107,241 @@ int upnp_renew_port(uint16_t internal_port, uint16_t external_port)
     /* Re-map with same ports to refresh the lease */
     uint16_t mapped = 0;
     return upnp_map_port(internal_port, external_port, &mapped);
+}
+
+/* ------------------------------------------------------------------ */
+/* IPv6 PCP 放行（Pinholing, RFC 6887）                                */
+/* ------------------------------------------------------------------ */
+
+static int get_default_gateway_v6(struct in6_addr *gw_addr)
+{
+#ifdef _WIN32
+    /* Windows Vista+ 使用 GetBestRoute2 查询默认 IPv6 网关 */
+    SOCKADDR_INET dst, best_src;
+    MIB_IPFORWARD_ROW2 row;
+    memset(&dst, 0, sizeof(dst));
+    memset(&best_src, 0, sizeof(best_src));
+    memset(&row, 0, sizeof(row));
+    dst.Ipv6.sin6_family = AF_INET6;
+    /* ::/0 默认路由；用公网 IPv6 目标触发选路 */
+    inet_pton(AF_INET6, "2001:4860:4860::8888", &dst.Ipv6.sin6_addr);
+    if (GetBestRoute2(NULL, 0, NULL, &dst, 0, &row, &best_src) != NO_ERROR)
+        return -1;
+    if (row.NextHop.si_family != AF_INET6)
+        return -1;
+    if (IN6_IS_ADDR_UNSPECIFIED(&row.NextHop.Ipv6.sin6_addr))
+        return -1;
+    *gw_addr = row.NextHop.Ipv6.sin6_addr;
+    return 0;
+
+#elif defined(__linux__)
+    FILE *f = fopen("/proc/net/ipv6_route", "r");
+    if (!f) return -1;
+    char dst_hex[33], dst_plen[4], src_hex[33], src_plen[4], nh_hex[33];
+    unsigned int metric, refcnt, use, flags;
+    char iface[32];
+    int found = -1;
+    unsigned int best_metric = 0xFFFFFFFFU;
+    while (fscanf(f, "%32s %2s %32s %2s %32s %x %x %x %x %31s",
+                  dst_hex, dst_plen, src_hex, src_plen, nh_hex,
+                  &metric, &refcnt, &use, &flags, iface) == 10) {
+        /* 仅匹配 ::/0 且 RTF_GATEWAY(0x2) & RTF_UP(0x1) */
+        if (strcmp(dst_hex, "00000000000000000000000000000000") == 0 &&
+            strcmp(dst_plen, "00") == 0 &&
+            (flags & 0x3U) == 0x3U &&
+            strcmp(nh_hex, "00000000000000000000000000000000") != 0 &&
+            metric < best_metric) {
+            struct in6_addr cand;
+            unsigned int byte;
+            int ok = 1;
+            for (int i = 0; i < 16; i++) {
+                if (sscanf(nh_hex + i * 2, "%2x", &byte) != 1) {
+                    ok = 0;
+                    break;
+                }
+                cand.s6_addr[i] = (uint8_t)byte;
+            }
+            if (ok) {
+                *gw_addr = cand;
+                best_metric = metric;
+                found = 0;
+            }
+        }
+    }
+    fclose(f);
+    return found;
+#else
+    (void)gw_addr;
+    return -1;
+#endif
+}
+
+static int pcp_map_ipv6_internal(const uint8_t client_ipv6[16],
+                                 uint16_t internal_port,
+                                 uint32_t lifetime_sec)
+{
+    if (!client_ipv6 || internal_port == 0)
+        return UPNP_ERR_NOTFOUND;
+
+    struct in6_addr gw6;
+    if (get_default_gateway_v6(&gw6) != 0)
+        return UPNP_ERR_NOTFOUND;
+
+    int sock = (int)socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0)
+        return UPNP_ERR_SOCKET;
+
+#ifdef _WIN32
+    {
+        DWORD bytesReturned = 0;
+        BOOL newBehavior = FALSE;
+        WSAIoctl(sock, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+                 NULL, 0, &bytesReturned, NULL, NULL);
+    }
+#endif
+
+    struct sockaddr_in6 addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr   = gw6;
+    addr.sin6_port   = htons(PCP_PORT);
+
+    pcp_req_hdr_t hdr;
+    pcp_map_req_t map;
+    memset(&hdr, 0, sizeof(hdr));
+    memset(&map, 0, sizeof(map));
+
+    hdr.version  = 2;
+    hdr.opcode   = 1; /* MAP */
+    hdr.lifetime = htonl(lifetime_sec);
+    memcpy(hdr.client_ip, client_ipv6, 16);
+
+    map.protocol      = 17; /* UDP */
+    map.internal_port = htons(internal_port);
+    map.external_port = (lifetime_sec == 0) ? 0 : htons(internal_port);
+    {
+        uint32_t t = (uint32_t)time(NULL);
+        memcpy(map.nonce,     &t,            4);
+        memcpy(map.nonce + 4, &internal_port, 2);
+        map.nonce[6]  = 0x6A;
+        map.nonce[7]  = 0xC1;
+        map.nonce[8]  = 0xA2;
+        map.nonce[9]  = 0x3B;
+        map.nonce[10] = (uint8_t)(t >> 8);
+        map.nonce[11] = (uint8_t)(t >> 16);
+    }
+
+    uint8_t pkt[sizeof(hdr) + sizeof(map)];
+    memcpy(pkt,               &hdr, sizeof(hdr));
+    memcpy(pkt + sizeof(hdr), &map, sizeof(map));
+
+    int timeout_ms = PCP_TIMEOUT_MS;
+    int ret = UPNP_ERR_TIMEOUT;
+
+    for (int i = 0; i < PCP_RETRIES; i++) {
+        if (sendto(sock, (const char*)pkt, sizeof(pkt), 0,
+                   (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+            ret = UPNP_ERR_SOCKET;
+            break;
+        }
+
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET((unsigned)sock, &fds);
+        struct timeval tv;
+        tv.tv_sec  = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+        if (select(sock + 1, &fds, NULL, NULL, &tv) > 0) {
+            uint8_t rbuf[sizeof(pcp_resp_hdr_t) + sizeof(pcp_map_resp_t)];
+            struct sockaddr_in6 from;
+            socklen_t fromlen = sizeof(from);
+            ssize_t n = recvfrom(sock, (char*)rbuf, sizeof(rbuf), 0,
+                                 (struct sockaddr*)&from, &fromlen);
+            if (n >= (ssize_t)(sizeof(pcp_resp_hdr_t) + sizeof(pcp_map_resp_t))) {
+                pcp_resp_hdr_t *rh = (pcp_resp_hdr_t*)rbuf;
+                pcp_map_resp_t *rm = (pcp_map_resp_t*)(rbuf + sizeof(pcp_resp_hdr_t));
+                if (rh->version == 2 &&
+                    rh->opcode  == 0x81 &&
+                    rh->result_code == 0 &&
+                    memcmp(rm->nonce, map.nonce, PCP_NONCE_LEN) == 0) {
+                    ret = UPNP_OK;
+                    break;
+                }
+            }
+        }
+        timeout_ms *= 2;
+    }
+
+    close(sock);
+    return ret;
+}
+
+int pcp_map_ipv6(const uint8_t client_ipv6[16], uint16_t internal_port,
+                 uint32_t lifetime_sec)
+{
+    return pcp_map_ipv6_internal(client_ipv6, internal_port, lifetime_sec);
+}
+
+typedef struct {
+    uint8_t  client_ipv6[16];
+    uint16_t port;
+    volatile int done;
+} pcp_v6_unmap_args_t;
+
+static void *pcp_v6_unmap_worker(void *arg)
+{
+    pcp_v6_unmap_args_t *a = (pcp_v6_unmap_args_t *)arg;
+    pcp_map_ipv6_internal(a->client_ipv6, a->port, 0);
+    a->done = 1;
+    return NULL;
+}
+
+void pcp_unmap_ipv6_async(const uint8_t client_ipv6[16], uint16_t internal_port)
+{
+    if (!client_ipv6 || internal_port == 0)
+        return;
+
+    pcp_v6_unmap_args_t *a = (pcp_v6_unmap_args_t *)malloc(sizeof(*a));
+    if (!a) {
+        pcp_map_ipv6_internal(client_ipv6, internal_port, 0);
+        return;
+    }
+    memcpy(a->client_ipv6, client_ipv6, 16);
+    a->port = internal_port;
+    a->done = 0;
+
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0,
+                                      (unsigned (__stdcall *)(void *))pcp_v6_unmap_worker,
+                                      a, 0, NULL);
+    if (!h) {
+        pcp_map_ipv6_internal(client_ipv6, internal_port, 0);
+        free(a);
+        return;
+    }
+    if (WaitForSingleObject(h, 500) == WAIT_OBJECT_0) {
+        CloseHandle(h);
+        free(a);
+    } else {
+        CloseHandle(h);
+    }
+#else
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, pcp_v6_unmap_worker, a) != 0) {
+        pcp_map_ipv6_internal(client_ipv6, internal_port, 0);
+        free(a);
+        return;
+    }
+    for (int i = 0; i < 50 && !a->done; i++) {
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (a->done) {
+        pthread_join(tid, NULL);
+        free(a);
+    } else {
+        pthread_detach(tid);
+    }
+#endif
 }

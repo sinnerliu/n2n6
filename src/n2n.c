@@ -498,6 +498,10 @@ size_t purge_peer_list( struct peer_info ** peer_list,
             }
 
             ++retval;
+            if (scan->has_direct_sock) {
+                closesocket(scan->direct_sock);
+                scan->has_direct_sock = 0;
+            }
             free(scan);
             scan = next;
         } else {
@@ -528,6 +532,10 @@ size_t clear_peer_list( struct peer_info ** peer_list )
         }
 
         ++retval;
+        if (scan->has_direct_sock) {
+            closesocket(scan->direct_sock);
+            scan->has_direct_sock = 0;
+        }
         free(scan);
         scan = next;
     }

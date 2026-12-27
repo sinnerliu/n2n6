@@ -275,6 +275,11 @@ struct peer_info {
     uint8_t             punch_retry_count; /* 打洞重试次数（用于低频退避冷却，防溢出封顶 255） */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    uint8_t             punch_pulse_left;  /* 本轮剩余非阻塞脉冲连发次数 */
+    uint64_t            punch_pulse_next_ms; /* 下次脉冲发送时间戳（毫秒） */
+    time_t              birthday_last_try; /* 上次触发受控生日攻击的时间戳 */
+    uint8_t             has_direct_sock;   /* 1=使用专用直连 direct_sock（生日攻击命中后接管） */
+    SOCKET              direct_sock;       /* 命中后保留的单个直连 UDP socket */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     time_t              last_proto_switch; /* 上次 IPv4/IPv6 协议栈切换时间（用于防抖冷却） */
@@ -467,6 +472,36 @@ typedef struct {
 #define N2N_TRANSOP_CC20_IDX    3
 #define N2N_TRANSOP_SPECK_IDX   4
 
+#define N2N_MAX_LOCAL_SOCKS     8
+
+/* 对称 NAT 子类型（纯 Edge 本地观测，不影响线格式） */
+#define N2N_SYM_SUBTYPE_UNKNOWN   0
+#define N2N_SYM_SUBTYPE_INC       1   /* 规律递增型 */
+#define N2N_SYM_SUBTYPE_RANDOM    2   /* 随机/大跳变型 */
+#define N2N_SYM_SUBTYPE_PRESERVE  3   /* 首映射保留本地端口倾向 */
+
+/* 受控生日攻击默认参数 */
+#define N2N_BIRTHDAY_DEFAULT_PORTS    64     /* 对称端默认临时 UDP 端口数 */
+#define N2N_BIRTHDAY_DURATION_MS      8000   /* 单次窗口持续时间（毫秒） */
+#define N2N_BIRTHDAY_COOLDOWN_SECS    180    /* 同一对端重新采样冷却时间（秒） */
+#define N2N_BIRTHDAY_CONE_MAX_PROBES  512    /* 圆锥端单次最多探测端口数 */
+#define N2N_BIRTHDAY_CONE_RATE_MS     12     /* 圆锥端发包间隔（~80 包/秒） */
+
+/* 生日攻击运行时状态（同一时刻全局最多 1 个并发任务） */
+typedef struct {
+    uint8_t   active;                           /* 1=进行中 */
+    uint8_t   is_sym_side;                      /* 1=本端为对称端开多端口，0=圆锥端随机探测 */
+    n2n_mac_t target_mac;                       /* 目标对端 MAC */
+    n2n_sock_t target_sock;                     /* 目标对端公网 IPv4（圆锥端仅用其 IP） */
+    uint64_t  deadline_ms;                      /* 窗口结束时间（毫秒） */
+    uint64_t  next_send_ms;                     /* 下一次发包时间（毫秒） */
+    int       sock_count;                       /* 已打开临时 socket 数量 */
+    int       send_idx;                         /* 对称端轮询发包索引 */
+    int       probes_sent;                      /* 已发送探测次数 */
+    uint32_t  prng_state;                       /* 轻量 PRNG 状态 */
+    SOCKET    socks[N2N_BIRTHDAY_DEFAULT_PORTS];/* 临时非阻塞 UDP 套接字 */
+} n2n_birthday_ctx_t;
+
 struct n2n_edge
 {
     int                 daemon;
@@ -576,6 +611,8 @@ struct n2n_edge
 
     /* NAT detection: twin probes to the SN's two ports + helper-socket bounce for cone sub-types */
     uint8_t             nat_type;       /* N2N_NAT_* */
+    uint8_t             nat_sym_subtype;/* N2N_SYM_SUBTYPE_*：本地观测到的对称 NAT 子类型 */
+    int32_t             nat_port_delta; /* 对称 NAT 观测到的端口步长（sn2_alt - sn2） */
     n2n_sock_t          nat_seen_sn1;   /* edge addr observed by sn1 (family=0 if none) */
     n2n_sock_t          nat_seen_sn2;   /* twin probe MAIN-port echo (also sn2 query ACK in failover) */
     n2n_sock_t          nat_seen_sn2_alt; /* alt-port echo: equal public ports prove per-IP mapping reuse */
@@ -604,11 +641,19 @@ struct n2n_edge
     n2n_sock_t          local_sock;
     int                 local_sock_ena;
 
-    n2n_sock_t          local_socks[3];
+    n2n_sock_t          local_socks[N2N_MAX_LOCAL_SOCKS];
     int                 local_socks_count;
 
-    /* UPnP/NAT-PMP */
+    /* UPnP/NAT-PMP/PCP */
     uint16_t            upnp_mapped_port;
+    uint8_t             upnp_renew_fails;  /* 连续续租失败次数（用于缩短重试与触发重映射） */
+    uint8_t             pcp_v6_active;     /* 1=已通过 PCP 为 IPv6 端口申请入站放行 */
+    uint8_t             pcp_v6_addr[IPV6_SIZE];
+    uint16_t            pcp_v6_port;
+
+    /* 受控生日攻击（默认开启，可通过 --no-birthday 关闭） */
+    uint8_t             birthday_disabled; /* 1=禁用生日攻击 */
+    n2n_birthday_ctx_t  birthday;
 
     time_t              last_resolve_check;
 

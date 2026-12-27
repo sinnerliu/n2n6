@@ -71,9 +71,35 @@
 #define TRANSOP_TICK_INTERVAL           (10) /* sec */
 #define PUNCH_ROUNDS                    5    /* punch rounds before giving up */
 #define PUNCH_ROUND_INTERVAL            2    /* sec: time between punch rounds */
+#define PUNCH_PULSE_EXTRA_COUNT         2    /* 每轮打洞额外补发的脉冲组数（含首组共 3 组） */
+#define PUNCH_PULSE_INTERVAL_MS         60   /* 毫秒：非阻塞脉冲连发间隔 */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
+
+/* 跨平台单调毫秒时间戳（供脉冲连发与生日攻击定时器使用） */
+static uint64_t edge_now_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    return (uint64_t)time(NULL) * 1000ULL;
+#endif
+}
+
+/* 对称 NAT 子类型可读名称 */
+static const char *sym_subtype_name(uint8_t sub)
+{
+    switch (sub) {
+    case N2N_SYM_SUBTYPE_INC:      return "inc";
+    case N2N_SYM_SUBTYPE_RANDOM:   return "random";
+    case N2N_SYM_SUBTYPE_PRESERVE: return "preserve";
+    default:                       return "unknown";
+    }
+}
 
 /** maximum length of command line arguments */
 #define MAX_CMDLINE_BUFFER_LENGTH       4096
@@ -388,6 +414,12 @@ static int edge_init(n2n_edge_t * eee)
     eee->known_peers    = NULL;
     eee->pending_peers  = NULL;
     eee->upnp_mapped_port = 0;
+    eee->upnp_renew_fails = 0;
+    eee->pcp_v6_active = 0;
+    memset(eee->pcp_v6_addr, 0, sizeof(eee->pcp_v6_addr));
+    eee->pcp_v6_port = 0;
+    eee->birthday_disabled = 0;
+    memset(&eee->birthday, 0, sizeof(eee->birthday));
 #ifdef _WIN32
     InitializeCriticalSection(&eee->peers_lock);
 #endif
@@ -410,6 +442,8 @@ static int edge_init(n2n_edge_t * eee)
     memset(&eee->sn1_probe_addr, 0, sizeof(n2n_sock_t));
     eee->sn_probe_cookie_valid = 0;
     eee->nat_type = N2N_NAT_UNKNOWN;
+    eee->nat_sym_subtype = N2N_SYM_SUBTYPE_UNKNOWN;
+    eee->nat_port_delta = 0;
     memset(&eee->nat_seen_sn1, 0, sizeof(n2n_sock_t));
     memset(&eee->nat_seen_sn2, 0, sizeof(n2n_sock_t));
     memset(&eee->nat_seen_sn2_alt, 0, sizeof(n2n_sock_t));
@@ -778,6 +812,20 @@ static void setup_upnp(n2n_edge_t *eee, int local_port) {
             traceEvent(TRACE_INFO, "Upnp: ... mapping failed");
         }
     }
+
+    /* 若本机具备公网 IPv6 地址，尝试通过 PCP (RFC 6887) 申请入站放行（Pinholing） */
+    if (eee->own_ipv6.family == AF_INET6 && eee->own_ipv6.port > 0) {
+        if (pcp_map_ipv6(eee->own_ipv6.addr.v6, eee->own_ipv6.port, UPNP_LEASE_TIME) == UPNP_OK) {
+            eee->pcp_v6_active = 1;
+            memcpy(eee->pcp_v6_addr, eee->own_ipv6.addr.v6, IPV6_SIZE);
+            eee->pcp_v6_port = eee->own_ipv6.port;
+            traceEvent(TRACE_NORMAL, "PCP IPv6: pinhole opened for UDP port %u",
+                       (unsigned)eee->pcp_v6_port);
+        } else {
+            eee->pcp_v6_active = 0;
+            traceEvent(TRACE_INFO, "PCP IPv6: pinhole unsupported or failed (ignored)");
+        }
+    }
 }
 
 /* ************************************** */
@@ -806,6 +854,349 @@ static int n2n_tick_transop( n2n_edge_t * eee, time_t now )
     return 0;
 }
 
+/* 生日攻击辅助函数依赖的前向声明（定义位于下文） */
+ssize_t sendto_sock( SOCKET fd, const void * buf, size_t len, const n2n_sock_t * dest );
+SOCKET sock_for_dest( const n2n_edge_t * eee, const n2n_sock_t * dest );
+static int is_empty_ip_address( const n2n_sock_t * sock );
+
+/** Select the correct UDP socket for a peer (prefer dedicated direct_sock from birthday hole punch). */
+static SOCKET sock_for_peer( const n2n_edge_t * eee, const struct peer_info * peer, const n2n_sock_t * dest )
+{
+    if (peer && peer->has_direct_sock && dest->family == AF_INET)
+        return peer->direct_sock;
+    return sock_for_dest(eee, dest);
+}
+
+static void birthday_stop( n2n_edge_t * eee )
+{
+    if (!eee->birthday.active && eee->birthday.sock_count == 0)
+        return;
+    for (int i = 0; i < eee->birthday.sock_count; i++) {
+        if (eee->birthday.socks[i] != (SOCKET)-1) {
+            closesocket(eee->birthday.socks[i]);
+            eee->birthday.socks[i] = (SOCKET)-1;
+        }
+    }
+    eee->birthday.sock_count = 0;
+    eee->birthday.active = 0;
+    eee->birthday.is_sym_side = 0;
+    eee->birthday.send_idx = 0;
+    eee->birthday.probes_sent = 0;
+}
+
+static int readFromIPSocket_buf( n2n_edge_t * eee, SOCKET fd,
+                                 const uint8_t * pre_buf, ssize_t pre_len,
+                                 const n2n_sock_t * pre_sender );
+
+static void birthday_send_probe_reg( n2n_edge_t * eee, SOCKET sock,
+                                     const n2n_sock_t * dst, const n2n_mac_t dstMac,
+                                     int include_reg )
+{
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    n2n_common_t cmn;
+    n2n_PROBE_t probe;
+    size_t idx = 0;
+
+    memset(&cmn, 0, sizeof(cmn));
+    cmn.ttl = N2N_DEFAULT_TTL;
+    cmn.pc  = n2n_probe;
+    cmn.flags = 0;
+    memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+    memcpy(probe.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
+    memcpy(probe.dstMac, dstMac, N2N_MAC_SIZE);
+    encode_PROBE(pktbuf, &idx, &cmn, &probe);
+    sendto_sock(sock, pktbuf, idx, dst);
+
+    if (include_reg) {
+        n2n_REGISTER_t reg;
+        idx = 0;
+        memset(&cmn, 0, sizeof(cmn));
+        memset(&reg, 0, sizeof(reg));
+        cmn.ttl = N2N_DEFAULT_TTL;
+        cmn.pc  = n2n_register;
+        cmn.flags = 0;
+        memcpy(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE);
+        memcpy(reg.srcMac, eee->device.mac_addr, N2N_MAC_SIZE);
+        memcpy(reg.dstMac, dstMac, N2N_MAC_SIZE);
+        encode_REGISTER(pktbuf, &idx, &cmn, &reg);
+        sendto_sock(sock, pktbuf, idx, dst);
+    }
+}
+
+static SOCKET birthday_open_nonblock_udp(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#ifdef _WIN32
+    if (s == INVALID_SOCKET)
+        return (SOCKET)-1;
+    {
+        u_long mode = 1;
+        ioctlsocket(s, FIONBIO, &mode);
+        DWORD bytesReturned = 0;
+        BOOL newBehavior = FALSE;
+        WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+                 NULL, 0, &bytesReturned, NULL, NULL);
+    }
+#else
+    if (s < 0)
+        return (SOCKET)-1;
+    {
+        int flags = fcntl(s, F_GETFL, 0);
+        if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    }
+#endif
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = 0;
+    if (bind(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        closesocket(s);
+        return (SOCKET)-1;
+    }
+    return s;
+}
+
+static uint32_t birthday_next_rand(n2n_birthday_ctx_t *b)
+{
+    uint32_t x = b->prng_state;
+    if (x == 0) x = 0x9E3779B9U;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    b->prng_state = x;
+    return x;
+}
+
+static int is_cone_nat(uint8_t t)
+{
+    return (t == N2N_NAT_FULL_CONE || t == N2N_NAT_RESTRICTED || t == N2N_NAT_PORT_RESTRICT);
+}
+
+/** 在常规打洞失败后按条件启动受控生日攻击（默认开启，--no-birthday 可禁用） */
+static void birthday_maybe_start( n2n_edge_t * eee, struct peer_info * peer, time_t now )
+{
+    if (eee->birthday_disabled || eee->use_ws || eee->birthday.active)
+        return;
+    if (eee->udp_sock == -1 || peer->sock.family != AF_INET || is_empty_ip_address(&peer->sock))
+        return;
+    if (peer->direct_seen > 0 || peer->has_direct_sock)
+        return;
+    if (peer->birthday_last_try != 0 && (now - peer->birthday_last_try) < N2N_BIRTHDAY_COOLDOWN_SECS)
+        return;
+
+    int self_sym = (eee->nat_type == N2N_NAT_SYMMETRIC);
+    int peer_sym = (peer->nat_type == N2N_NAT_SYMMETRIC);
+    int self_cone = is_cone_nat(eee->nat_type);
+    int peer_cone = is_cone_nat(peer->nat_type);
+
+    if (!((self_sym && peer_cone) || (self_cone && peer_sym)))
+        return;
+
+    uint64_t now_ms = edge_now_ms();
+    memset(&eee->birthday, 0, sizeof(eee->birthday));
+    for (int i = 0; i < N2N_BIRTHDAY_DEFAULT_PORTS; i++)
+        eee->birthday.socks[i] = (SOCKET)-1;
+
+    eee->birthday.active = 1;
+    eee->birthday.is_sym_side = self_sym ? 1 : 0;
+    memcpy(eee->birthday.target_mac, peer->mac_addr, N2N_MAC_SIZE);
+    eee->birthday.target_sock = peer->sock;
+    eee->birthday.deadline_ms = now_ms + N2N_BIRTHDAY_DURATION_MS;
+    eee->birthday.next_send_ms = now_ms;
+    eee->birthday.prng_state = (uint32_t)(now_ms ^ ((uint32_t)peer->sock.port << 16) ^
+                                          ((uint32_t)peer->mac_addr[5] << 8) ^ 0xA5A55A5AU);
+    peer->birthday_last_try = now;
+
+    MACSTR_TMP(mac_tmp);
+    if (self_sym) {
+        int opened = 0;
+        for (int i = 0; i < N2N_BIRTHDAY_DEFAULT_PORTS; i++) {
+            SOCKET s = birthday_open_nonblock_udp();
+            if (s == (SOCKET)-1)
+                break;
+            eee->birthday.socks[opened++] = s;
+        }
+        eee->birthday.sock_count = opened;
+        if (opened == 0) {
+            birthday_stop(eee);
+            return;
+        }
+        traceEvent(TRACE_NORMAL, "Birthday punch started (sym side, %d ports, cooldown %ds) -> %s",
+                   opened, N2N_BIRTHDAY_COOLDOWN_SECS, PEER_ID(mac_tmp, peer));
+    } else {
+        traceEvent(TRACE_NORMAL, "Birthday punch started (cone side, max %d probes, cooldown %ds) -> %s",
+                   N2N_BIRTHDAY_CONE_MAX_PROBES, N2N_BIRTHDAY_COOLDOWN_SECS, PEER_ID(mac_tmp, peer));
+    }
+}
+
+/* 简单校验来自临时 socket 的 UDP 包是否为当前社区的合法 n2n 报文（避免杂包误接管） */
+static int birthday_packet_looks_valid(const n2n_edge_t *eee, const uint8_t *buf, ssize_t len)
+{
+    if (len < 20)
+        return 0;
+    if (buf[0] == N2N_PKT_VERSION_COMPACT)
+        return 1;
+    n2n_common_t cmn;
+    size_t rem = (size_t)len, idx = 0;
+    if (decode_common(&cmn, buf, &rem, &idx) < 0)
+        return 0;
+    if (memcmp(cmn.community, eee->community_name, N2N_COMMUNITY_SIZE) != 0)
+        return 0;
+    return (cmn.pc == n2n_probe || cmn.pc == n2n_register ||
+            cmn.pc == n2n_register_ack || cmn.pc == n2n_packet);
+}
+
+static void birthday_poll_direct_list( n2n_edge_t * eee, struct peer_info * list )
+{
+    uint8_t buf[BYPASS_PKT_BUF_SIZE];
+    struct peer_info *scan = list;
+    while (scan) {
+        struct peer_info *next = scan->next;
+        if (scan->has_direct_sock) {
+            SOCKET dfd = scan->direct_sock;
+            for (int _di = 0; _di < 64; _di++) {
+                struct sockaddr_in sa;
+                socklen_t sl = sizeof(sa);
+                ssize_t rlen = recvfrom(dfd, (char*)buf, sizeof(buf),
+#ifdef _WIN32
+                                        0,
+#else
+                                        MSG_DONTWAIT,
+#endif
+                                        (struct sockaddr*)&sa, &sl);
+                if (rlen <= 0)
+                    break;
+                if (sa.sin_family != AF_INET)
+                    continue;
+                n2n_sock_t sender;
+                memset(&sender, 0, sizeof(sender));
+                sender.family = AF_INET;
+                sender.port = ntohs(sa.sin_port);
+                memcpy(sender.addr.v4, &sa.sin_addr, IPV4_SIZE);
+                readFromIPSocket_buf(eee, dfd, buf, rlen, &sender);
+                if (!scan->has_direct_sock)
+                    break;
+            }
+        }
+        scan = next;
+    }
+}
+
+/** 主循环 10ms tick 驱动生日攻击发包与临时/直连 socket 轮询（绕开 Windows FD_SETSIZE=64 与 Linux recvmmsg 槽位） */
+static void birthday_tick( n2n_edge_t * eee, uint64_t now_ms )
+{
+    PEERS_LOCK(eee);
+    birthday_poll_direct_list(eee, eee->known_peers);
+    birthday_poll_direct_list(eee, eee->pending_peers);
+
+    if (!eee->birthday.active) {
+        PEERS_UNLOCK(eee);
+        return;
+    }
+
+    struct peer_info *kp = find_peer_by_mac(eee->known_peers, eee->birthday.target_mac);
+    if (kp && kp->direct_seen > 0) {
+        birthday_stop(eee);
+        PEERS_UNLOCK(eee);
+        return;
+    }
+    if (now_ms >= eee->birthday.deadline_ms) {
+        traceEvent(TRACE_INFO, "Birthday punch window finished without hit");
+        birthday_stop(eee);
+        PEERS_UNLOCK(eee);
+        return;
+    }
+
+    if (eee->birthday.is_sym_side) {
+        if (now_ms >= eee->birthday.next_send_ms && eee->birthday.sock_count > 0) {
+            int batch = 2;
+            while (batch-- > 0 && eee->birthday.send_idx < eee->birthday.sock_count) {
+                SOCKET s = eee->birthday.socks[eee->birthday.send_idx++];
+                if (s != (SOCKET)-1)
+                    birthday_send_probe_reg(eee, s, &eee->birthday.target_sock,
+                                            eee->birthday.target_mac, 1);
+            }
+            if (eee->birthday.send_idx >= eee->birthday.sock_count) {
+                eee->birthday.send_idx = 0;
+                eee->birthday.next_send_ms = now_ms + 1500;
+            } else {
+                eee->birthday.next_send_ms = now_ms + 10;
+            }
+        }
+    } else {
+        if (eee->birthday.probes_sent < N2N_BIRTHDAY_CONE_MAX_PROBES &&
+            now_ms >= eee->birthday.next_send_ms) {
+            n2n_sock_t cand = eee->birthday.target_sock;
+            cand.port = (uint16_t)(1024U + (birthday_next_rand(&eee->birthday) % 64512U));
+            birthday_send_probe_reg(eee, eee->udp_sock, &cand, eee->birthday.target_mac, 0);
+            eee->birthday.probes_sent++;
+            eee->birthday.next_send_ms = now_ms + N2N_BIRTHDAY_CONE_RATE_MS;
+            if (eee->birthday.probes_sent >= N2N_BIRTHDAY_CONE_MAX_PROBES) {
+                uint64_t grace_end = now_ms + 1000;
+                if (grace_end < eee->birthday.deadline_ms)
+                    eee->birthday.deadline_ms = grace_end;
+            }
+        }
+    }
+
+    if (eee->birthday.is_sym_side) {
+        uint8_t buf[BYPASS_PKT_BUF_SIZE];
+        for (int i = 0; i < eee->birthday.sock_count; i++) {
+            SOCKET s = eee->birthday.socks[i];
+            if (s == (SOCKET)-1)
+                continue;
+            struct sockaddr_in sa;
+            socklen_t sl = sizeof(sa);
+            ssize_t rlen = recvfrom(s, (char*)buf, sizeof(buf),
+#ifdef _WIN32
+                                    0,
+#else
+                                    MSG_DONTWAIT,
+#endif
+                                    (struct sockaddr*)&sa, &sl);
+            if (rlen <= 0 || sa.sin_family != AF_INET)
+                continue;
+            if (memcmp(&sa.sin_addr, eee->birthday.target_sock.addr.v4, IPV4_SIZE) != 0)
+                continue;
+            if (!birthday_packet_looks_valid(eee, buf, rlen))
+                continue;
+
+            /* 命中！摘出该 socket 防止被 birthday_stop() 关闭 */
+            eee->birthday.socks[i] = (SOCKET)-1;
+            n2n_mac_t tmac;
+            memcpy(tmac, eee->birthday.target_mac, N2N_MAC_SIZE);
+            birthday_stop(eee);
+
+            struct peer_info *p = find_peer_by_mac(eee->known_peers, tmac);
+            if (!p) p = find_peer_by_mac(eee->pending_peers, tmac);
+            if (p) {
+                n2n_sock_t sender;
+                memset(&sender, 0, sizeof(sender));
+                sender.family = AF_INET;
+                sender.port = ntohs(sa.sin_port);
+                memcpy(sender.addr.v4, &sa.sin_addr, IPV4_SIZE);
+
+                if (p->has_direct_sock)
+                    closesocket(p->direct_sock);
+                p->has_direct_sock = 1;
+                p->direct_sock = s;
+                birthday_send_probe_reg(eee, s, &sender, tmac, 1);
+                MACSTR_TMP(mac_tmp);
+                n2n_sock_str_t sbuf;
+                traceEvent(TRACE_NORMAL, "Birthday punch HIT for %s via %s (kept 1 socket, closed others)",
+                           PEER_ID(mac_tmp, p), sock_to_cstr(sbuf, &sender));
+                readFromIPSocket_buf(eee, s, buf, rlen, &sender);
+            } else {
+                closesocket(s);
+            }
+            break;
+        }
+    }
+
+    PEERS_UNLOCK(eee);
+}
+
 /** Deinitialise the edge and deallocate any owned memory. */
 static void edge_deinit(n2n_edge_t * eee)
 {
@@ -827,6 +1218,17 @@ static void edge_deinit(n2n_edge_t * eee)
         upnp_unmap_port_async(eee->upnp_mapped_port);
         eee->upnp_mapped_port = 0;
     }
+    if (eee->pcp_v6_active && eee->pcp_v6_port != 0) {
+        traceEvent(TRACE_NORMAL, "Removing IPv6 PCP pinhole for port %u (async)",
+                   (unsigned)eee->pcp_v6_port);
+        pcp_unmap_ipv6_async(eee->pcp_v6_addr, eee->pcp_v6_port);
+        eee->pcp_v6_active = 0;
+        eee->pcp_v6_port = 0;
+    }
+    eee->upnp_renew_fails = 0;
+
+    /* 生日攻击：关闭尚未结束的临时套接字 */
+    birthday_stop(eee);
 
     clear_peer_list( &(eee->pending_peers) );
     clear_peer_list( &(eee->known_peers) );
@@ -907,6 +1309,7 @@ static void help() {
     printf("-v                       | Make more verbose. Repeat as required.\n");
     printf("-w                       | WebSocket mode: relay via supernode over WS (TCP), disable P2P.\n");
     printf("-Z <mode>                | Relay stance: 0 = refuse, 1 = default, 2 = willing, 3 = force.\n");
+    printf("--no-birthday            | Disable birthday-attack hole punching for symmetric NAT (default: enabled).\n");
     printf("-h                       | Show this help message.\n");
 
     printf("\nEnvironment variables:\n");
@@ -1280,6 +1683,139 @@ static void send_register( n2n_edge_t * eee,
 }
 
 
+#ifdef _WIN32
+/* 判断 Windows 网卡是否为常见虚拟/容器/VPN 适配器（用于降权，不硬丢弃） */
+static int is_virtual_adapter_win(const IP_ADAPTER_ADDRESSES *a)
+{
+    static const wchar_t * const k_kw[] = {
+        L"Virtual", L"VMware", L"VirtualBox", L"Hyper-V", L"vEthernet",
+        L"WSL", L"Docker", L"TAP-", L"Tailscale", L"ZeroTier", L"Npcap",
+        L"Bluetooth", NULL
+    };
+    for (int i = 0; k_kw[i]; i++) {
+        if ((a->Description && wcsstr(a->Description, k_kw[i])) ||
+            (a->FriendlyName && wcsstr(a->FriendlyName, k_kw[i])))
+            return 1;
+    }
+    return 0;
+}
+#else
+/* 判断 Linux/Unix 网卡名是否为常见虚拟/容器/VPN 接口 */
+static int is_virtual_iface_unix(const char *name)
+{
+    static const char * const k_prefixes[] = {
+        "n2n", "tun", "tap", "docker", "br-", "veth", "virbr",
+        "vmnet", "vboxnet", "zt", "tailscale", "utun", "wg", "dummy", NULL
+    };
+    for (int i = 0; k_prefixes[i]; i++) {
+        if (strncmp(name, k_prefixes[i], strlen(k_prefixes[i])) == 0)
+            return 1;
+    }
+    return 0;
+}
+#endif
+
+static void append_local_sock_unique(n2n_edge_t *eee, const uint8_t ip4[IPV4_SIZE], uint16_t port)
+{
+    if (eee->local_socks_count >= N2N_MAX_LOCAL_SOCKS)
+        return;
+    if (eee->local_sock_ena && memcmp(ip4, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
+        return;
+    for (int i = 0; i < eee->local_socks_count; i++) {
+        if (memcmp(ip4, eee->local_socks[i].addr.v4, IPV4_SIZE) == 0)
+            return;
+    }
+    n2n_sock_str_t sockbuf;
+    eee->local_socks[eee->local_socks_count].family = AF_INET;
+    eee->local_socks[eee->local_socks_count].port = port;
+    memcpy(eee->local_socks[eee->local_socks_count].addr.v4, ip4, IPV4_SIZE);
+    eee->local_socks_count++;
+    traceEvent(TRACE_INFO, "Additional local IP: %s",
+               sock_to_cstr(sockbuf, &eee->local_socks[eee->local_socks_count-1]));
+}
+
+/** Collect additional local IPs for multi-homed hosts (filter/deprioritize virtual NICs). */
+static void collect_additional_local_ips(n2n_edge_t *eee, uint16_t local_port)
+{
+    /* 先采集物理网卡 IP，再以虚拟网卡 IP 作为兜底填满剩余槽位 */
+    uint8_t fallback_ips[N2N_MAX_LOCAL_SOCKS][IPV4_SIZE];
+    int fallback_count = 0;
+    eee->local_socks_count = 0;
+
+#ifdef _WIN32
+    ULONG buflen = 15000;
+    IP_ADAPTER_ADDRESSES *pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
+    if (pAddresses && GetAdaptersAddresses(AF_INET,
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            NULL, pAddresses, &buflen) == NO_ERROR) {
+        IP_ADAPTER_ADDRESSES *pCurr = pAddresses;
+        while (pCurr) {
+            if (pCurr->OperStatus != IfOperStatusUp ||
+                pCurr->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+                pCurr->IfType == IF_TYPE_TUNNEL) {
+                pCurr = pCurr->Next;
+                continue;
+            }
+            int is_virt = is_virtual_adapter_win(pCurr);
+            IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurr->FirstUnicastAddress;
+            while (pUnicast) {
+                if (pUnicast->Address.lpSockaddr &&
+                    pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
+                    struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
+                    uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
+                    int is_private = ((addr_ip >> 24) == 10) ||
+                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                                     ((addr_ip >> 16) == (192 << 8 | 168));
+                    if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
+                        if (!is_virt) {
+                            append_local_sock_unique(eee, (const uint8_t*)&pAddr->sin_addr.s_addr, local_port);
+                        } else if (fallback_count < N2N_MAX_LOCAL_SOCKS) {
+                            memcpy(fallback_ips[fallback_count++], &pAddr->sin_addr.s_addr, IPV4_SIZE);
+                        }
+                    }
+                }
+                pUnicast = pUnicast->Next;
+            }
+            pCurr = pCurr->Next;
+        }
+        free(pAddresses);
+    } else {
+        free(pAddresses);
+    }
+#else
+    struct ifaddrs *ifaddr, *ifa;
+    if (getifaddrs(&ifaddr) == 0) {
+        for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
+                continue;
+            if ((ifa->ifa_flags & IFF_LOOPBACK) || !(ifa->ifa_flags & IFF_BROADCAST))
+                continue;
+            if (!(ifa->ifa_flags & IFF_UP))
+                continue;
+            struct sockaddr_in *pAddr = (struct sockaddr_in *)ifa->ifa_addr;
+            uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
+            int is_private = ((addr_ip >> 24) == 10) ||
+                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                         ((addr_ip >> 16) == (192 << 8 | 168));
+            if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
+                if (!is_virtual_iface_unix(ifa->ifa_name)) {
+                    append_local_sock_unique(eee, (const uint8_t*)&pAddr->sin_addr.s_addr, local_port);
+                } else if (fallback_count < N2N_MAX_LOCAL_SOCKS) {
+                    memcpy(fallback_ips[fallback_count++], &pAddr->sin_addr.s_addr, IPV4_SIZE);
+                }
+            }
+        }
+        freeifaddrs(ifaddr);
+    }
+#endif
+    /* 物理网卡未填满槽位时，再补充虚拟网卡地址作为兜底 */
+    for (int i = 0; i < fallback_count && eee->local_socks_count < N2N_MAX_LOCAL_SOCKS; i++) {
+        append_local_sock_unique(eee, fallback_ips[i], local_port);
+    }
+    if (eee->local_socks_count > 0)
+        traceEvent(TRACE_NORMAL, "Found %d additional local IP(s)", eee->local_socks_count);
+}
+
 /** Automatically detect LAN IP address for same-NAT direct connect.
  *  Uses connect()+getsockname() to find the exit IP towards supernode.
  *  Only uses the result if it's a private IP address. */
@@ -1325,89 +1861,8 @@ static void set_localip( n2n_edge_t * eee )
                    sock_to_cstr(sockbuf, &eee->local_sock));
     else
         traceEvent(TRACE_WARNING, "set_localip: no private lan address found");
-    
-    /* Collect additional local IPs for multi-homed hosts */
-    eee->local_socks_count = 0;
-    
-#ifdef _WIN32
-    /* Windows: use GetAdaptersAddresses */
-    ULONG buflen = 15000;
-    IP_ADAPTER_ADDRESSES *pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
-    if (pAddresses && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, pAddresses, &buflen) == NO_ERROR) {
-        IP_ADAPTER_ADDRESSES *pCurrAddresses = pAddresses;
-        while (pCurrAddresses && eee->local_socks_count < 3) {
-            IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurrAddresses->FirstUnicastAddress;
-            while (pUnicast && eee->local_socks_count < 3) {
-                if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
-                    struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
-                    uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
-                    int is_private = ((addr_ip >> 24) == 10) ||
-                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                                     ((addr_ip >> 16) == (192 << 8 | 168));
-                    if (!is_private || addr_ip == ntohl(eee->device.ip_addr)) {
-                        pUnicast = pUnicast->Next;
-                        continue;
-                    }
-                    /* Skip if same as local_sock */
-                    if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0) {
-                        pUnicast = pUnicast->Next;
-                        continue;
-                    }
-                    eee->local_socks[eee->local_socks_count].family = AF_INET;
-                    eee->local_socks[eee->local_socks_count].port = local_port;
-                    memcpy(eee->local_socks[eee->local_socks_count].addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
-                    eee->local_socks_count++;
-                    traceEvent(TRACE_INFO, "Additional local IP: %s",
-                               sock_to_cstr(sockbuf, &eee->local_socks[eee->local_socks_count-1]));
-                }
-                pUnicast = pUnicast->Next;
-            }
-            pCurrAddresses = pCurrAddresses->Next;
-        }
-        free(pAddresses);
-    }
-#else
-    /* Linux/Unix: use getifaddrs */
-    struct ifaddrs *ifaddr, *ifa;
-    if (getifaddrs(&ifaddr) == 0) {
-        for (ifa = ifaddr; ifa != NULL && eee->local_socks_count < 3; ifa = ifa->ifa_next) {
-            struct sockaddr_in *pAddr;
-            uint32_t addr_ip;
-            int is_private;
-            
-            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
-                continue;
-            /* Skip loopback and n2n interface */
-            if (ifa->ifa_flags & IFF_LOOPBACK)
-                continue;
-            if (strncmp(ifa->ifa_name, "n2n", 3) == 0 || strncmp(ifa->ifa_name, "tun", 3) == 0)
-                continue;
-            /* Skip interfaces without broadcast (point-to-point, VPN) */
-            if (!(ifa->ifa_flags & IFF_BROADCAST))
-                continue;
-            
-            pAddr = (struct sockaddr_in *)ifa->ifa_addr;
-            addr_ip = ntohl(pAddr->sin_addr.s_addr);
-            is_private = ((addr_ip >> 24) == 10) ||
-                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                         ((addr_ip >> 16) == (192 << 8 | 168));
-            if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
-                /* Skip if same as local_sock */
-                if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
-                    continue;
-                eee->local_socks[eee->local_socks_count].family = AF_INET;
-                eee->local_socks[eee->local_socks_count].port = local_port;
-                memcpy(eee->local_socks[eee->local_socks_count].addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
-                eee->local_socks_count++;
-                traceEvent(TRACE_INFO, "Additional local IP: %s",
-                           sock_to_cstr(sockbuf, &eee->local_socks[eee->local_socks_count-1]));
-            }
-        }
-        freeifaddrs(ifaddr);
-    }
-#endif
-    if (eee->local_socks_count > 0)
-        traceEvent(TRACE_NORMAL, "Found %d additional local IP(s)", eee->local_socks_count);
+
+    collect_additional_local_ips(eee, local_port);
 }
 
 /** Send a QUERY_PEER packet to supernode asking for target's address. */
@@ -1664,10 +2119,10 @@ static void send_register_super( n2n_edge_t * eee,
     }
 }
 
-/** Send a REGISTER_ACK packet to a peer edge. */
-static void send_register_ack( n2n_edge_t * eee,
-                               const n2n_sock_t * remote_peer,
-                               const n2n_REGISTER_t * reg )
+static void send_register_ack_on_sock( n2n_edge_t * eee,
+                                       SOCKET fd,
+                                       const n2n_sock_t * remote_peer,
+                                       const n2n_REGISTER_t * reg )
 {
     uint8_t pktbuf[N2N_PKT_BUF_SIZE];
     size_t idx;
@@ -1692,8 +2147,17 @@ static void send_register_ack( n2n_edge_t * eee,
     traceEvent( TRACE_INFO, "send REGISTER_ACK %s",
         sock_to_cstr( sockbuf, remote_peer ) );
 
+    SOCKET out_fd = (fd != (SOCKET)-1 && fd != eee->udp_sock && fd != eee->udp_sock6)
+                  ? fd : sock_for_dest(eee, remote_peer);
+    sendto_sock( out_fd, pktbuf, idx, remote_peer );
+}
 
-    sendto_sock( sock_for_dest(eee, remote_peer), pktbuf, idx, remote_peer );
+/** Send a REGISTER_ACK packet to a peer edge. */
+static void send_register_ack( n2n_edge_t * eee,
+                               const n2n_sock_t * remote_peer,
+                               const n2n_REGISTER_t * reg )
+{
+    send_register_ack_on_sock( eee, (SOCKET)-1, remote_peer, reg );
 }
 
 
@@ -1775,18 +2239,18 @@ static void send_probe_ack( n2n_edge_t * eee,
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
 
-/** One punch round: PROBE+REGISTER back-to-back at the peer's latest known
- *  address (IPv6 only when both sides have a usable IPv6, else IPv4).
- *  若对端携带有效的局域网候选地址，则顺带向真实内网端口补发探测，提高局域网直连率。 */
-static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
+/** 发送单次候选探测（IPv4 与 IPv6 并发竞速 + 局域网真实端口顺带探测） */
+static void punch_send_candidates( n2n_edge_t * eee, struct peer_info * peer )
 {
-    int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6);
+    int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6 && eee->udp_sock6 != -1);
     int peer_has_ipv6 = (peer->sock6.family == AF_INET6 &&
                          !is_empty_ip_address(&peer->sock6));
+    /* IPv4 与 IPv6 并发探测，避免 IPv6 入站被防火墙拦截时阻塞 IPv4 打洞 */
     if ( we_have_ipv6 && peer_has_ipv6 ) {
         send_probe(eee, &peer->sock6, peer->mac_addr);
         send_register(eee, &peer->sock6);
-    } else if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
+    }
+    if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
         send_probe(eee, &peer->sock, peer->mac_addr);
         send_register(eee, &peer->sock);
     }
@@ -1808,6 +2272,29 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
                 send_register(eee, &peer->sockets[1]);
             }
         }
+    }
+}
+
+/** One punch round: 首组立即发送，并武装非阻塞小脉冲连发（抗偶发丢包）。 */
+static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
+{
+    punch_send_candidates(eee, peer);
+    peer->punch_pulse_left = PUNCH_PULSE_EXTRA_COUNT;
+    peer->punch_pulse_next_ms = edge_now_ms() + PUNCH_PULSE_INTERVAL_MS;
+}
+
+/** 主循环 10ms tick 驱动的非阻塞脉冲连发（绝不 sleep 阻塞主循环） */
+static void tick_punch_pulses( n2n_edge_t * eee, uint64_t now_ms )
+{
+    struct peer_info *scan = eee->pending_peers;
+    while ( scan ) {
+        if ( scan->punch_pulse_left > 0 && !scan->punch_failed &&
+             now_ms >= scan->punch_pulse_next_ms ) {
+            punch_send_candidates(eee, scan);
+            scan->punch_pulse_left--;
+            scan->punch_pulse_next_ms = now_ms + PUNCH_PULSE_INTERVAL_MS;
+        }
+        scan = scan->next;
     }
 }
 
@@ -1912,6 +2399,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             if ( prev ) prev->next = scan->next;
             else eee->pending_peers = scan->next;
             scan = scan->next;
+            if (tmp->has_direct_sock) { closesocket(tmp->direct_sock); tmp->has_direct_sock = 0; }
             free(tmp);
             continue;
         } else if ( scan->punch_failed )
@@ -1927,6 +2415,8 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
+                /* 常规打洞已失败至少 1 轮，且满足一端对称一端圆锥时，尝试升级为受控生日攻击 */
+                birthday_maybe_start(eee, scan, now);
                 traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u, backoff %ds)",
                            PEER_ID(mac_tmp, scan),
                            scan->punch_retry_count,
@@ -2044,7 +2534,7 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                 memcpy(probe.dstMac, scan->mac_addr, N2N_MAC_SIZE);
 
                 encode_PROBE(pktbuf, &idx, &cmn, &probe);
-                sendto_sock(sock_for_dest(eee, keepalive_addr), pktbuf, idx, keepalive_addr);
+                sendto_sock(sock_for_peer(eee, scan, keepalive_addr), pktbuf, idx, keepalive_addr);
 
                 scan->last_probe_sent = now;
                 traceEvent(TRACE_INFO, "Keepalive PROBE sent to %s (idle %lds)",
@@ -2070,6 +2560,10 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                                PEER_ID(mac_tmp, scan));
                     /* Stay in known_peers: relay keeps data flowing while QUERY_PEER re-punches. */
                     scan->direct_seen        = 0;
+                    if (scan->has_direct_sock) {
+                        closesocket(scan->direct_sock);
+                        scan->has_direct_sock = 0;
+                    }
                     scan->punch_start_time   = 0;
                     scan->punch_failed       = 0;
                     scan->punch_retry_count  = 0;
@@ -2770,6 +3264,8 @@ static void sn_switch_to( n2n_edge_t * eee, size_t idx )
 static int nat_refresh_rebuild( n2n_edge_t * eee )
 {
     eee->nat_type = N2N_NAT_UNKNOWN;
+    eee->nat_sym_subtype = N2N_SYM_SUBTYPE_UNKNOWN;
+    eee->nat_port_delta = 0;
     memset(&eee->nat_seen_sn1, 0, sizeof(n2n_sock_t));
     memset(&eee->nat_seen_sn2, 0, sizeof(n2n_sock_t));
     memset(&eee->nat_seen_sn2_alt, 0, sizeof(n2n_sock_t));
@@ -2813,6 +3309,33 @@ static int nat_addr_private( const uint8_t * a ) /* network-order IPv4 */
     return ( a[0] == 10 ) ||
            ( a[0] == 172 && a[1] >= 16 && a[1] <= 31 ) ||
            ( a[0] == 192 && a[1] == 168 );
+}
+
+/* 根据 sn2 与 sn2_alt 观测端口差值，识别对称 NAT 子类型（仅本地诊断与策略参考） */
+static void nat_classify_sym_subtype( n2n_edge_t * eee )
+{
+    if ( eee->nat_seen_sn2.family != AF_INET ||
+         eee->nat_seen_sn2_alt.family != AF_INET )
+        return;
+
+    int32_t d = (int32_t)eee->nat_seen_sn2_alt.port - (int32_t)eee->nat_seen_sn2.port;
+    uint16_t lport = get_local_udp_port(eee);
+    uint8_t new_sub = N2N_SYM_SUBTYPE_RANDOM;
+    if ( d != 0 && d >= -16 && d <= 16 ) {
+        new_sub = N2N_SYM_SUBTYPE_INC;
+    } else if ( lport != 0 &&
+                (eee->nat_seen_sn2.port == lport || eee->nat_seen_sn2_alt.port == lport) ) {
+        new_sub = N2N_SYM_SUBTYPE_PRESERVE;
+    }
+
+    if ( new_sub != eee->nat_sym_subtype || d != eee->nat_port_delta ) {
+        eee->nat_sym_subtype = new_sub;
+        eee->nat_port_delta = d;
+        traceEvent( TRACE_NORMAL, "Symmetric NAT subtype: %s (delta=%+d, sn2=%u, alt=%u)",
+                    sym_subtype_name(new_sub), (int)d,
+                    (unsigned)eee->nat_seen_sn2.port,
+                    (unsigned)eee->nat_seen_sn2_alt.port );
+    }
 }
 
 static void nat_classify( n2n_edge_t * eee )
@@ -2883,6 +3406,9 @@ static void nat_classify( n2n_edge_t * eee )
      * the edge already holds (a real mapping change reset nat_type itself). */
     if ( new_type == N2N_NAT_UNKNOWN && eee->nat_type != N2N_NAT_UNKNOWN )
         return;
+
+    if ( new_type == N2N_NAT_SYMMETRIC )
+        nat_classify_sym_subtype( eee );
 
     if ( new_type == eee->nat_type )
         return;
@@ -3385,6 +3911,7 @@ static const struct option long_options[] = {
   { "bypass",          optional_argument, NULL, 'b' },
   { "gaming",          no_argument,       NULL, 'G' },
   { "relay-willing",   required_argument, NULL, 'Z' }, /* 0=refuse,1=default,2=willing,3=force */
+  { "no-birthday",     no_argument,       NULL, 1001 }, /* disable symmetric-NAT birthday punch */
   { NULL,              0,                 NULL,  0  }
 };
 
@@ -3414,6 +3941,7 @@ static int send_PACKET( n2n_edge_t * eee,
      * force relay via supernode. Windows: the TAP thread briefly blocks on
      * PEERS_LOCK — preferable to dropping the packet on lock contention. */
     int probing = 0;
+    SOCKET direct_tx_fd = (SOCKET)-1;
     if (eee->use_ws) {
         dest = 0;
         destination = eee->supernode;
@@ -3433,12 +3961,16 @@ static int send_PACKET( n2n_edge_t * eee,
             dst_peer = find_peer_by_mac(eee->known_peers, dstMac);
             if (dst_peer && dst_peer->last_probe_sent > 0)
                 probing = 1;
+            if (dst_peer)
+                direct_tx_fd = sock_for_peer(eee, dst_peer, &destination);
         } else {
             dest = find_peer_destination(eee, dstMac, &destination, &dst_peer);
             if (dest) {
                 ++(eee->tx_p2p); eee->p2p_tx_bytes += pktlen;
                 if (dst_peer && dst_peer->last_probe_sent > 0)
                     probing = 1;
+                if (dst_peer)
+                    direct_tx_fd = sock_for_peer(eee, dst_peer, &destination);
                 memcpy(eee->cached_dst_mac, dstMac, N2N_MAC_SIZE);
                 eee->cached_dst_sock = destination;
                 eee->cached_dst_time = now;
@@ -3455,8 +3987,9 @@ static int send_PACKET( n2n_edge_t * eee,
     traceEvent( TRACE_DEBUG, "send_PACKET to %s", sock_to_cstr( sockbuf, &destination ) );
 
     if (dest) {
-        /* Direct path first */
-        sendto_sock( sock_for_dest(eee, &destination), pktbuf, pktlen, &destination );
+        /* Direct path first (prefer peer->direct_sock if birthday punch won) */
+        SOCKET out_fd = (direct_tx_fd != (SOCKET)-1) ? direct_tx_fd : sock_for_dest(eee, &destination);
+        sendto_sock( out_fd, pktbuf, pktlen, &destination );
         if (probing) {
             /* Probe window: also relay via supernode so no data is lost
              * while the direct path is being verified. */
@@ -4719,12 +5252,22 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
         else strcpy(sup_str, "never");
         if (eee->last_p2p) snprintf(p2p_str, sizeof(p2p_str), "%lus ago", (unsigned long)(now - eee->last_p2p));
         else strcpy(p2p_str, "never");
-        msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
-                           "%s up %dd_%02dh_%02dm | pend/known_peers %u/%u | last_super/p2p %s/%s | nat %s",
-                           date_str, days, hours, mins,
-                           (unsigned int)peer_list_size(eee->pending_peers),
-                           (unsigned int)peer_list_size(eee->known_peers),
-                           sup_str, p2p_str, N2N_NAT_NAME(eee->nat_type));
+        if ( eee->nat_type == N2N_NAT_SYMMETRIC && eee->nat_sym_subtype != N2N_SYM_SUBTYPE_UNKNOWN ) {
+            msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                               "%s up %dd_%02dh_%02dm | pend/known_peers %u/%u | last_super/p2p %s/%s | nat %s(%s:%+d)",
+                               date_str, days, hours, mins,
+                               (unsigned int)peer_list_size(eee->pending_peers),
+                               (unsigned int)peer_list_size(eee->known_peers),
+                               sup_str, p2p_str, N2N_NAT_NAME(eee->nat_type),
+                               sym_subtype_name(eee->nat_sym_subtype), (int)eee->nat_port_delta);
+        } else {
+            msg_len = snprintf((char*)udp_buf, N2N_PKT_BUF_SIZE,
+                               "%s up %dd_%02dh_%02dm | pend/known_peers %u/%u | last_super/p2p %s/%s | nat %s",
+                               date_str, days, hours, mins,
+                               (unsigned int)peer_list_size(eee->pending_peers),
+                               (unsigned int)peer_list_size(eee->known_peers),
+                               sup_str, p2p_str, N2N_NAT_NAME(eee->nat_type));
+        }
         msg_len += snprintf((char*)udp_buf + msg_len, N2N_PKT_BUF_SIZE - (size_t)msg_len,
                             "\n");
     }
@@ -4900,6 +5443,10 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
             try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, &pending->sock6 );
         } else {
             try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
+            /* 双栈并发：首轮同时尝试 IPv4，防止 IPv6 入站被防火墙拦截时干等 */
+            if ( pending->sock.family == AF_INET && eee->udp_sock != -1 ) {
+                try_send_register( eee, 1, pending->mac_addr, &pending->sock );
+            }
             if ( same_lan_net ) {
                 n2n_sock_t best_local = matched_local;
                 uint16_t local_port = get_local_udp_port(eee);
@@ -4960,7 +5507,9 @@ static void send_gaming_arp_probe (n2n_edge_t *eee, uint32_t assigned_ip)
 /** Read a datagram from the main UDP socket to the internet.
  *  @return 1 if a packet was read (caller should try to read more),
  *          0 if no more data is available (queue drained). */
-static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
+static int readFromIPSocket_buf( n2n_edge_t * eee, SOCKET fd,
+                                 const uint8_t * pre_buf, ssize_t pre_len,
+                                 const n2n_sock_t * pre_sender )
 {
     n2n_common_t        cmn; /* common fields in the packet header */
     static int          first_ok_message_shown = 0;
@@ -4982,6 +5531,17 @@ static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
     time_t              now = 0;
 
     size_t              i;
+
+    /* 预读报文路径（用于生日攻击临时 socket 及命中后的 direct_sock，绕开 recvmmsg 双槽位缓存） */
+    if (pre_buf != NULL && pre_len > 0 && pre_sender != NULL) {
+        if ((size_t)pre_len > sizeof(udp_buf))
+            return 0;
+        memcpy(udp_buf, pre_buf, (size_t)pre_len);
+        recvlen = pre_len;
+        sender = *pre_sender;
+        orig_sender = &sender;
+        goto process_n2n_packet;
+    }
 
     /* WS mode: read from WebSocket connection, sender is fixed as supernode */
     if (eee->use_ws && fd == eee->ws_conn.fd && eee->ws_conn.state == WS_OPEN) {
@@ -5425,7 +5985,7 @@ process_n2n_packet:
                 PEERS_UNLOCK(eee);
             }
 
-            send_register_ack(eee, orig_sender, &reg);
+            send_register_ack_on_sock(eee, fd, orig_sender, &reg);
         }
         else if(msg_type == MSG_TYPE_REGISTER_ACK)
         {
@@ -6206,6 +6766,8 @@ process_n2n_packet:
                                 {
                                     /* Fresh mapping: old observations are dead, restart classification */
                                     eee->nat_type = N2N_NAT_UNKNOWN;
+    eee->nat_sym_subtype = N2N_SYM_SUBTYPE_UNKNOWN;
+    eee->nat_port_delta = 0;
                                     memset(&eee->nat_seen_sn1, 0, sizeof(n2n_sock_t));
                                     memset(&eee->nat_seen_sn2, 0, sizeof(n2n_sock_t));
                                     memset(&eee->nat_seen_sn2_alt, 0, sizeof(n2n_sock_t));
@@ -6294,6 +6856,7 @@ process_n2n_packet:
                     dereg_ip = scan->assigned_ip;
                     if (prev) prev->next = scan->next;
                     else eee->known_peers = scan->next;
+                    if (scan->has_direct_sock) { closesocket(scan->direct_sock); scan->has_direct_sock = 0; }
                     free(scan);
                     break;
                 }
@@ -6306,6 +6869,7 @@ process_n2n_packet:
                 if (memcmp(scan->mac_addr, dereg.srcMac, N2N_MAC_SIZE) == 0) {
                     if (prev) prev->next = scan->next;
                     else eee->pending_peers = scan->next;
+                    if (scan->has_direct_sock) { closesocket(scan->direct_sock); scan->has_direct_sock = 0; }
                     free(scan);
                     break;
                 }
@@ -6338,6 +6902,11 @@ process_n2n_packet:
 /** Build DNS query packet for TXT record.
  *  Returns the length of the query packet.
  */
+static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
+{
+    return readFromIPSocket_buf(eee, fd, NULL, 0, NULL);
+}
+
 static int build_dns_query(const char *domain, uint16_t qtype, uint8_t *buf, size_t buf_size, uint16_t txn_id) {
     if (!domain || !buf || buf_size < 256)
         return -1;
@@ -7279,6 +7848,9 @@ if (argc > 1 && argv[1][0] != '-' && access(argv[1], R_OK) == 0) {
         "46K:k:a:c:Eu:g:m:M:d:l:p:fvhrt:R:A:b::wGT:Z:", long_options, NULL
     )) != EOF) {
         switch (opt) {
+        case 1001:
+            eee.birthday_disabled = 1;
+            break;
         case '4':
             eee.sn_af = AF_INET;
         break;
@@ -8278,9 +8850,15 @@ static int run_loop(n2n_edge_t * eee )
         PEERS_LOCK(eee);
         /* WS mode disables P2P hole-punching, forces relay via supernode */
         if (!eee->use_ws) {
+            uint64_t now_ms = edge_now_ms();
+            tick_punch_pulses(eee, now_ms);
             check_punch_timeouts(eee, nowTime);
         }
         PEERS_UNLOCK(eee);
+
+        if (!eee->use_ws) {
+            birthday_tick(eee, edge_now_ms());
+        }
 
         /* WS reconnection: retry every 5s after disconnect, re-register immediately on reconnect */
         if (eee->use_ws && eee->ws_conn.state != WS_OPEN) {
@@ -8405,6 +8983,7 @@ static int run_loop(n2n_edge_t * eee )
                         struct peer_info *next = scan->next;
                         if (prev) prev->next = next;
                         else eee->pending_peers = next;
+                        if (scan->has_direct_sock) { closesocket(scan->direct_sock); scan->has_direct_sock = 0; }
                         free(scan);
                         scan = next;
                         ++removed;
@@ -8426,6 +9005,7 @@ static int run_loop(n2n_edge_t * eee )
                         else eee->known_peers = next;
                         if (bypass_has_peers(eee->bp) && scan->assigned_ip != 0)
                             bypass_peer_gone(eee->bp, scan->assigned_ip);
+                        if (scan->has_direct_sock) { closesocket(scan->direct_sock); scan->has_direct_sock = 0; }
                         free(scan);
                         scan = next;
                         ++removed;
@@ -8497,26 +9077,61 @@ static int run_loop(n2n_edge_t * eee )
             lastIfaceCheck = nowTime;
         }
 
-        /* Renew UPnP/NAT-PMP lease before it expires */
-        if (eee->upnp_mapped_port != 0 &&
-            (nowTime - lastUpnpRenew) > UPNP_RENEW_THRESHOLD)
+        /* Renew UPnP/NAT-PMP/PCP lease before it expires (with fast retry & remap self-heal) */
         {
-            /* Determine actual local port from socket */
-            uint16_t local_port = eee->upnp_mapped_port;
-            struct sockaddr_in bound;
-            socklen_t blen = sizeof(bound);
-            if (getsockname(eee->udp_sock, (struct sockaddr*)&bound, &blen) == 0)
-                local_port = ntohs(bound.sin_port);
+            time_t renew_interval = (eee->upnp_renew_fails > 0) ? 60 : UPNP_RENEW_THRESHOLD;
+            if (eee->upnp_mapped_port != 0 &&
+                (nowTime - lastUpnpRenew) > renew_interval)
+            {
+                uint16_t local_port = get_local_udp_port(eee);
+                if (local_port == 0)
+                    local_port = eee->upnp_mapped_port;
 
-            if (upnp_renew_port(local_port, eee->upnp_mapped_port) == UPNP_OK) {
-                traceEvent(TRACE_INFO, "Upnp: lease renewed for port %u",
-                           (unsigned)eee->upnp_mapped_port);
-            } else {
-                traceEvent(TRACE_WARNING,
-                           "Upnp: lease renewal failed for port %u",
-                           (unsigned)eee->upnp_mapped_port);
+                if (upnp_renew_port(local_port, eee->upnp_mapped_port) == UPNP_OK) {
+                    eee->upnp_renew_fails = 0;
+                    traceEvent(TRACE_INFO, "Upnp: lease renewed for port %u",
+                               (unsigned)eee->upnp_mapped_port);
+                } else {
+                    if (eee->upnp_renew_fails < 255)
+                        eee->upnp_renew_fails++;
+                    traceEvent(TRACE_WARNING,
+                               "Upnp: lease renewal failed for port %u (attempt %u)",
+                               (unsigned)eee->upnp_mapped_port,
+                               (unsigned)eee->upnp_renew_fails);
+                    if (eee->upnp_renew_fails >= 2) {
+                        uint16_t remapped = 0;
+                        if (upnp_map_port(local_port, 0, &remapped) == UPNP_OK && remapped != 0) {
+                            traceEvent(TRACE_NORMAL, "Upnp: re-mapped udp port %u -> %u",
+                                       (unsigned)eee->upnp_mapped_port, (unsigned)remapped);
+                            eee->upnp_mapped_port = remapped;
+                            eee->upnp_renew_fails = 0;
+                        } else {
+                            traceEvent(TRACE_WARNING, "Upnp: re-map failed, clearing stale mapping %u",
+                                       (unsigned)eee->upnp_mapped_port);
+                            eee->upnp_mapped_port = 0;
+                            eee->upnp_renew_fails = 0;
+                        }
+                    }
+                }
+                lastUpnpRenew = nowTime;
             }
-            lastUpnpRenew = nowTime;
+            /* 定期续租 IPv6 PCP 入站放行 */
+            if (eee->pcp_v6_active && eee->pcp_v6_port != 0) {
+                static time_t lastPcpV6Renew = 0;
+                if (lastPcpV6Renew == 0)
+                    lastPcpV6Renew = nowTime;
+                else if ((nowTime - lastPcpV6Renew) > UPNP_RENEW_THRESHOLD) {
+                    if (pcp_map_ipv6(eee->pcp_v6_addr, eee->pcp_v6_port, UPNP_LEASE_TIME) == UPNP_OK) {
+                        traceEvent(TRACE_INFO, "PCP IPv6: pinhole renewed for port %u",
+                                   (unsigned)eee->pcp_v6_port);
+                    } else {
+                        traceEvent(TRACE_WARNING, "PCP IPv6: pinhole renew failed for port %u",
+                                   (unsigned)eee->pcp_v6_port);
+                        eee->pcp_v6_active = 0;
+                    }
+                    lastPcpV6Renew = nowTime;
+                }
+            }
         }
 
     } /* while */

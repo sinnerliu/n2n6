@@ -54,4 +54,16 @@ void upnp_unmap_port(uint16_t external_port);
  */
 void upnp_unmap_port_async(uint16_t external_port);
 
+/**
+ * 通过 PCP (RFC 6887) 为本机公网 IPv6 UDP 端口申请网关入站放行（Pinholing）。
+ * 若网关不支持 PCP 或无响应则快速超时返回负数，不阻塞启动。
+ */
+int pcp_map_ipv6(const uint8_t client_ipv6[16], uint16_t internal_port,
+                 uint32_t lifetime_sec);
+
+/**
+ * 异步撤销 IPv6 PCP 放行（lifetime=0），避免退出时阻塞。
+ */
+void pcp_unmap_ipv6_async(const uint8_t client_ipv6[16], uint16_t internal_port);
+
 #endif /* _N2N_UPNP_H_ */
