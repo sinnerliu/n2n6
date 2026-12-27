@@ -893,21 +893,8 @@ ssize_t sendto_sock( SOCKET fd, const void * buf, size_t len, const n2n_sock_t *
     sent = sendto( fd, buf, len, 0/*flags*/,
                    (struct sockaddr*) &peer_addr, addr_len );
 
-    /* Single-thread design: a retry loop would block the main thread,
-     * preventing UDP ACK processing and destroying throughput.
-     * If the send buffer is full, drop the packet — TCP retransmits.
-     * The 128-loop in the main loop processes ACKs quickly so TCP
-     * can recover from any loss. */
-#ifndef _WIN32
-    for( int retry = 0; retry < 50 && sent < 0; retry++ )
-    {
-        if( errno != EAGAIN && errno != EWOULDBLOCK )
-            break;
-        usleep(1000);
-        sent = sendto( fd, buf, len, 0/*flags*/,
-                       (struct sockaddr*) &peer_addr, addr_len );
-    }
-#endif
+    /* 单线程主循环模型下不做阻塞重试：发送缓冲满时直接返回，由上层 TCP 重传恢复，
+     * 避免 usleep 阻塞主线程导致无法及时处理 ACK 与新连接 SYN。 */
 
     if ( sent < 0 )
     {
@@ -3809,8 +3796,8 @@ retry2:
                     send_packet2net(eee, eth_pkt, len);
             }
 
-            /* Drain more frames (TAP is non-blocking now) */
-            for (int _di = 0; _di < 7; _di++) {
+            /* 批量排空更多 TAP 帧（非阻塞），与 UDP 收包循环配额保持均衡 */
+            for (int _di = 0; _di < 63; _di++) {
                 ssize_t dlen = tuntap_read(&(eee->device), eth_pkt, N2N_PKT_BUF_SIZE);
                 if (dlen <= 0) break;
                 traceEvent(TRACE_DEBUG, "### Rx TAP packet (drain %d) for %s",
@@ -4933,6 +4920,26 @@ static void send_gaming_arp_probe (n2n_edge_t *eee, uint32_t assigned_ip)
                (assigned_ip>>8)&0xFF, assigned_ip&0xFF);
 }
 
+#ifdef __linux__
+#define EDGE_RECVMMSG_VLEN 16
+typedef struct {
+    int inited;
+    int idx;
+    int cnt;
+    struct mmsghdr msgs[EDGE_RECVMMSG_VLEN];
+    struct iovec iovecs[EDGE_RECVMMSG_VLEN];
+    uint8_t bufs[EDGE_RECVMMSG_VLEN][BYPASS_PKT_BUF_SIZE];
+    struct sockaddr_in6 senders[EDGE_RECVMMSG_VLEN];
+} edge_rx_batch_t;
+static edge_rx_batch_t g_rx_batches[2];
+
+static inline int edge_rx_batch_has_pending(const n2n_edge_t *eee, SOCKET fd)
+{
+    int slot = (fd == eee->udp_sock6) ? 1 : 0;
+    return (g_rx_batches[slot].idx < g_rx_batches[slot].cnt);
+}
+#endif
+
 /** Read a datagram from the main UDP socket to the internet.
  *  @return 1 if a packet was read (caller should try to read more),
  *          0 if no more data is available (queue drained). */
@@ -4976,19 +4983,8 @@ static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
 #ifdef __linux__
     /* Linux 下使用 recvmmsg 批量收包（IPv4/IPv6 独立缓存槽位，避免交替调用时丢包或串包） */
     {
-        #define EDGE_RECVMMSG_VLEN 16
-        typedef struct {
-            int inited;
-            int idx;
-            int cnt;
-            struct mmsghdr msgs[EDGE_RECVMMSG_VLEN];
-            struct iovec iovecs[EDGE_RECVMMSG_VLEN];
-            uint8_t bufs[EDGE_RECVMMSG_VLEN][BYPASS_PKT_BUF_SIZE];
-            struct sockaddr_in6 senders[EDGE_RECVMMSG_VLEN];
-        } edge_rx_batch_t;
-        static edge_rx_batch_t rx_batches[2];
         int slot = (fd == eee->udp_sock6) ? 1 : 0;
-        edge_rx_batch_t *b = &rx_batches[slot];
+        edge_rx_batch_t *b = &g_rx_batches[slot];
 
         if (!b->inited) {
             memset(b->msgs, 0, sizeof(b->msgs));
@@ -5077,8 +5073,9 @@ static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
         udp_buf[2] == BYPASS_MAGIC_2) {
         if (bypass_has_peers(eee->bp)) {
             bypass_handle_recv(eee->bp, udp_buf, recvlen, &sender);
-            /* Drain a few more bypass packets from UDP buffer
-             * to reduce select cycle overhead at high throughput. */
+#ifndef __linux__
+            /* 非 Linux 平台直接排空少量 bypass 报文以减少 select 切换开销；
+             * Linux 下由 recvmmsg 批量缓存统一顺序消费，避免绕过缓存导致乱序。 */
             for (int _di = 0; _di < 7; _di++) {
                 static uint8_t db[BYPASS_PKT_BUF_SIZE];
                 struct sockaddr_storage dsa;
@@ -5121,6 +5118,7 @@ static int readFromIPSocket( n2n_edge_t * eee, SOCKET fd )
                 } else continue;
                 bypass_handle_recv(eee->bp, db, (size_t)dlen, &ds);
             }
+#endif
         }
         return 1; /* bypass packet processed, may be more queued */
     }
@@ -7852,6 +7850,9 @@ static int run_loop(n2n_edge_t * eee )
 #endif
 
     /* Main loop: select() waits on the TAP fd or the UDP/TCP socket, then dispatches */
+#ifdef _WIN32
+    int win_more_io = 0; /* 上一轮若未排空收发队列，下一轮立即轮询不睡眠 */
+#endif
 
     while(keep_running && g_edge_running)
     {
@@ -7997,7 +7998,7 @@ static int run_loop(n2n_edge_t * eee )
          * Linux plain select. WinSock event binding would break SO_SNDBUF back-pressure. */
 #ifdef _WIN32
         {
-            /* WFSO on TAP overlap + UDP events; 10 ms tick; post-WFSO select(0) drains the fds */
+            /* WFSO 等待 TAP 重叠事件与 UDP 事件；若上一轮未排空则超时置 0 立即继续 */
             HANDLE handles[3];
             int n_handles = 0;
             HANDLE h_tap = eee->device.overlap_read.hEvent;
@@ -8005,10 +8006,13 @@ static int run_loop(n2n_edge_t * eee )
             if (eee->device.udp_sock_event)  handles[n_handles++] = eee->device.udp_sock_event;  /* [1] */
             if (eee->device.udp_sock6_event) handles[n_handles++] = eee->device.udp_sock6_event; /* [2] */
 
+            DWORD wait_ms = win_more_io ? 0 : (DWORD)N2N_MAINLOOP_TICK_MS;
+            win_more_io = 0;
+
             DWORD wfso_rc;
             if (n_handles > 0) {
                 wfso_rc = WaitForMultipleObjects((DWORD)n_handles, handles,
-                                                 FALSE, N2N_MAINLOOP_TICK_MS);
+                                                 FALSE, wait_ms);
             } else {
                 /* No event handles (init failure): sleep instead of spinning */
                 static unsigned warn_suppress = 0;
@@ -8020,12 +8024,13 @@ static int run_loop(n2n_edge_t * eee )
                 wfso_rc = WAIT_TIMEOUT;
             }
 
-            /* select() below de-queues the FD events and re-arms the WSA event */
-            if (wfso_rc != WAIT_TIMEOUT && n_handles > 0 &&
-                (wfso_rc - WAIT_OBJECT_0) < (DWORD)n_handles)
-            {
-                /* WSA events need no direct handling: the select(0) pass picks them up */
-                (void)0;
+            /* 复位 WSAEventSelect 绑定的手动重置事件，避免收到首个 UDP 包后永久触发忙轮询 */
+            if (wfso_rc != WAIT_TIMEOUT) {
+                WSANETWORKEVENTS ne;
+                if (eee->device.udp_sock_event && eee->udp_sock != -1)
+                    WSAEnumNetworkEvents(eee->udp_sock, eee->device.udp_sock_event, &ne);
+                if (eee->device.udp_sock6_event && eee->udp_sock6 != -1)
+                    WSAEnumNetworkEvents(eee->udp_sock6, eee->device.udp_sock6_event, &ne);
             }
 
             /* Only harvest when the TAP event fired; never call
@@ -8039,16 +8044,24 @@ static int run_loop(n2n_edge_t * eee )
                 if (len > 0) {
                     process_tap_rx_frame(eee, eee->device.read_buf, len);
                 }
+                int _ti = 0;
                 ssize_t slen;
-                while ((slen = tuntap_read_begin_overlapped(&eee->device)) > 0) {
+                while (_ti < 64 && (slen = tuntap_read_begin_overlapped(&eee->device)) > 0) {
                     process_tap_rx_frame(eee, eee->device.read_buf, slen);
+                    _ti++;
                 }
+                if (_ti == 64 && !eee->device.read_pending)
+                    win_more_io = 1;
             } else if (!eee->device.read_pending) {
                 /* No IRP in flight (lost one, or first tick). Resubmit. */
+                int _ti = 0;
                 ssize_t slen;
-                while ((slen = tuntap_read_begin_overlapped(&eee->device)) > 0) {
+                while (_ti < 64 && (slen = tuntap_read_begin_overlapped(&eee->device)) > 0) {
                     process_tap_rx_frame(eee, eee->device.read_buf, slen);
+                    _ti++;
                 }
+                if (_ti == 64 && !eee->device.read_pending)
+                    win_more_io = 1;
             }
             /* else: TAP IRP still pending — leave it */
 
@@ -8086,9 +8099,16 @@ static int run_loop(n2n_edge_t * eee )
         }
 #else
         {
+#ifdef __linux__
+            /* 若 recvmmsg 缓存仍有未消费的尾包，本轮 select 不阻塞，避免尾包滞留 10ms */
+            int has_rx_pending = edge_rx_batch_has_pending(eee, eee->udp_sock) ||
+                                 (eee->udp_sock6 != -1 && edge_rx_batch_has_pending(eee, eee->udp_sock6));
+#else
+            int has_rx_pending = 0;
+#endif
             struct timeval tick;
             tick.tv_sec  = 0;
-            tick.tv_usec = N2N_MAINLOOP_TICK_MS * 1000;  /* 10 ms */
+            tick.tv_usec = has_rx_pending ? 0 : (N2N_MAINLOOP_TICK_MS * 1000);  /* 10 ms */
             rc = select(max_sock + 1, &socket_mask,
                         bypass_active ? &bypass_write_mask : NULL, NULL, &tick);
         }
@@ -8127,25 +8147,49 @@ static int run_loop(n2n_edge_t * eee )
             n2n_tick_transop( eee, nowTime );
         }
 
-        if(rc > 0)
+#ifdef __linux__
+        int batch_v4 = edge_rx_batch_has_pending(eee, eee->udp_sock);
+        int batch_v6 = (eee->udp_sock6 != -1 && edge_rx_batch_has_pending(eee, eee->udp_sock6));
+        if (rc > 0 || batch_v4 || batch_v6)
+#else
+        if (rc > 0)
+#endif
         {
             /* Any or all of the FDs could have input; check them all. */
-            if(FD_ISSET(eee->udp_sock, &socket_mask))
+            if (FD_ISSET(eee->udp_sock, &socket_mask)
+#ifdef __linux__
+                || batch_v4
+#endif
+                )
             {
                 /* Drain UDP queue: read until no more packets (non-blocking).
                  * 128 cap prevents starvation of other FDs (TAP, mgmt, etc). */
-                for (int _di = 0; _di < 128; _di++) {
+                int _di;
+                for (_di = 0; _di < 128; _di++) {
                     if (!readFromIPSocket(eee, eee->udp_sock))
                         break;
                 }
+#ifdef _WIN32
+                if (_di == 128)
+                    win_more_io = 1;
+#endif
             }
 
-            if(eee->udp_sock6 != -1 && FD_ISSET(eee->udp_sock6, &socket_mask))
+            if (eee->udp_sock6 != -1 && (FD_ISSET(eee->udp_sock6, &socket_mask)
+#ifdef __linux__
+                || batch_v6
+#endif
+                ))
             {
-                for (int _di = 0; _di < 128; _di++) {
+                int _di;
+                for (_di = 0; _di < 128; _di++) {
                     if (!readFromIPSocket(eee, eee->udp_sock6))
                         break;
                 }
+#ifdef _WIN32
+                if (_di == 128)
+                    win_more_io = 1;
+#endif
             }
 
             /* WS mode: drain like the UDP loop (128 cap) — ws_recv decodes
@@ -8153,10 +8197,15 @@ static int run_loop(n2n_edge_t * eee )
             if (eee->use_ws && eee->ws_conn.state == WS_OPEN &&
                 eee->ws_conn.fd >= 0 &&
                 FD_ISSET(eee->ws_conn.fd, &socket_mask)) {
-                for (int _wi = 0; _wi < 128; _wi++) {
+                int _wi;
+                for (_wi = 0; _wi < 128; _wi++) {
                     if (readFromIPSocket(eee, eee->ws_conn.fd) == 0)
                         break;
                 }
+#ifdef _WIN32
+                if (_wi == 128)
+                    win_more_io = 1;
+#endif
             }
 
             if(eee->mgmt_sock != -1 && FD_ISSET(eee->mgmt_sock, &socket_mask))

@@ -389,12 +389,21 @@ static DWORD WINAPI tuntap_write_thread(LPVOID lpArg) {
         return 1;
 
     while (tuntap->write_thread_running) {
-        int head = tuntap->write_queue_head;
-        int tail = tuntap->write_queue_tail;
-        if (head == tail) {
+        /* 持锁检查队列是否为空，避免无锁判空与仅空时 SetEvent 之间产生丢失唤醒（睡死 50ms） */
+        EnterCriticalSection(&tuntap->write_lock);
+        while (tuntap->write_thread_running &&
+               tuntap->write_queue_head == tuntap->write_queue_tail) {
+            ResetEvent(tuntap->write_event);
+            LeaveCriticalSection(&tuntap->write_lock);
             WaitForSingleObject(tuntap->write_event, 50);
-            continue;
+            EnterCriticalSection(&tuntap->write_lock);
         }
+        if (!tuntap->write_thread_running) {
+            LeaveCriticalSection(&tuntap->write_lock);
+            break;
+        }
+        int head = tuntap->write_queue_head;
+        LeaveCriticalSection(&tuntap->write_lock);
 
         struct win_write_packet *pkt = &tuntap->write_queue[head];
         ResetEvent(overlap_write.hEvent);
