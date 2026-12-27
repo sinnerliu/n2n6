@@ -3493,6 +3493,24 @@ static void sn_switch_to( n2n_edge_t * eee, size_t idx )
  * rebuild): reset all classification fields, rebuild the socket on a fresh
  * random mapping (empty filter whitelist = brother's N2NF probe is a stranger
  * again), re-fire the probe and arm the window timer. Returns 0 on success. */
+/* 重建 UDP socket 时联动清理生日攻击临时句柄与失效的端口映射状态 */
+static void cleanup_on_socket_rebuild( n2n_edge_t * eee )
+{
+    birthday_stop(eee);
+    if (eee->upnp_mapped_port != 0) {
+        upnp_unmap_port_async(eee->upnp_mapped_port);
+        eee->upnp_mapped_port = 0;
+        eee->upnp_renew_fails = 0;
+    }
+    if (eee->pcp_v6_active && eee->pcp_v6_port != 0) {
+        pcp_unmap_ipv6_async(eee->pcp_v6_addr, eee->pcp_v6_port);
+        eee->pcp_v6_active = 0;
+        eee->pcp_v6_port = 0;
+    }
+    eee->pcp_v6_fails = 0;
+    eee->pcp_v6_last_try = 0;
+}
+
 static int nat_refresh_rebuild( n2n_edge_t * eee )
 {
     eee->nat_type = N2N_NAT_UNKNOWN;
@@ -3514,6 +3532,7 @@ static int nat_refresh_rebuild( n2n_edge_t * eee )
     eee->nat_final = 0;
     eee->nat_reprobe = 0;
     eee->nat_suppress_remap = 0;
+    cleanup_on_socket_rebuild(eee);
     closesocket(eee->udp_sock);   eee->udp_sock  = -1;
     if (eee->udp_sock6 != -1) { closesocket(eee->udp_sock6); eee->udp_sock6 = -1; }
     if (setup_sockets(eee, 0 /* random port */) < 0) {
@@ -3789,6 +3808,7 @@ static void nat_autorecover( n2n_edge_t * eee )
         }
     }
 
+    cleanup_on_socket_rebuild( eee );
     closesocket( eee->udp_sock );
     eee->udp_sock = -1;
     if ( eee->udp_sock6 != -1 ) {
@@ -3800,6 +3820,7 @@ static void nat_autorecover( n2n_edge_t * eee )
         traceEvent(TRACE_ERROR, "NAT autorecover: rebinding the local port failed");
         return;
     }
+    setup_upnp( eee, (int)eee->local_port );
 
     /* Re-register at once so the SN (and through it every peer) learns the new
      * endpoint instead of the abandoned one. */
@@ -5652,6 +5673,11 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_round_time = 0;
     pending->punch_pulse_left = 0;
     pending->punch_v4_due_ms = 0;
+    /* 收到新地址重打洞时释放尚未升入 known_peers 的旧专用 direct_sock，避免干扰新轮次 */
+    if ( pending->has_direct_sock ) {
+        closesocket( pending->direct_sock );
+        pending->has_direct_sock = 0;
+    }
     pending->lan_punch_start = 0;
     pending->lan_punch_done = 0;
     /* 重置上一次的局域网候选状态，防止旧状态污染后续打洞轮次 */

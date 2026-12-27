@@ -1240,15 +1240,17 @@ static int pcp_map_ipv6_internal(const uint8_t client_ipv6[16],
     map.internal_port = htons(internal_port);
     map.external_port = (lifetime_sec == 0) ? 0 : htons(internal_port);
     {
+        /* 混淆时间、高精度时钟、递增计数与栈地址生成 PCP nonce，避免固定可预测模式 */
+        static uint32_t s_pcp_seq = 0;
+        uint32_t seq = ++s_pcp_seq;
         uint32_t t = (uint32_t)time(NULL);
-        memcpy(map.nonce,     &t,            4);
-        memcpy(map.nonce + 4, &internal_port, 2);
-        map.nonce[6]  = 0x6A;
-        map.nonce[7]  = 0xC1;
-        map.nonce[8]  = 0xA2;
-        map.nonce[9]  = 0x3B;
-        map.nonce[10] = (uint8_t)(t >> 8);
-        map.nonce[11] = (uint8_t)(t >> 16);
+        uint32_t c = (uint32_t)clock();
+        uint32_t p = (uint32_t)(uintptr_t)&addr;
+        uint32_t mix = t ^ (c * 2654435761U) ^ (p * 1597334677U) ^ (seq * 2246822519U);
+        memcpy(map.nonce,     &mix,           4);
+        memcpy(map.nonce + 4, &t,             4);
+        memcpy(map.nonce + 8, &seq,           2);
+        memcpy(map.nonce + 10, &internal_port, 2);
     }
 
     uint8_t pkt[sizeof(hdr) + sizeof(map)];
@@ -1285,7 +1287,8 @@ static int pcp_map_ipv6_internal(const uint8_t client_ipv6[16],
             if (n >= (ssize_t)(sizeof(pcp_resp_hdr_t) + sizeof(pcp_map_resp_t))) {
                 pcp_resp_hdr_t *rh = (pcp_resp_hdr_t*)rbuf;
                 pcp_map_resp_t *rm = (pcp_map_resp_t*)(rbuf + sizeof(pcp_resp_hdr_t));
-                if (rh->version == 2 &&
+                if (memcmp(&from.sin6_addr, &gw6, 16) == 0 &&
+                    rh->version == 2 &&
                     rh->opcode  == 0x81 &&
                     rh->result_code == 0 &&
                     memcmp(rm->nonce, map.nonce, PCP_NONCE_LEN) == 0) {
