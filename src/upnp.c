@@ -270,7 +270,11 @@ static int natpmp_map(uint16_t internal_port, uint16_t external_port,
 
         fd_set fds;
         FD_ZERO(&fds);
-        FD_SET((unsigned)sock, &fds);
+#ifdef _WIN32
+        FD_SET((SOCKET)sock, &fds);
+#else
+        FD_SET(sock, &fds);
+#endif
         struct timeval tv;
         tv.tv_sec  = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
@@ -414,7 +418,11 @@ static int pcp_map(uint16_t internal_port, uint16_t external_port,
 
         fd_set fds;
         FD_ZERO(&fds);
-        FD_SET((unsigned)sock, &fds);
+#ifdef _WIN32
+        FD_SET((SOCKET)sock, &fds);
+#else
+        FD_SET(sock, &fds);
+#endif
         struct timeval tv;
         tv.tv_sec  = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
@@ -1247,7 +1255,11 @@ static int pcp_map_ipv6_internal(const uint8_t client_ipv6[16],
 
         fd_set fds;
         FD_ZERO(&fds);
-        FD_SET((unsigned)sock, &fds);
+#ifdef _WIN32
+        FD_SET((SOCKET)sock, &fds);
+#else
+        FD_SET(sock, &fds);
+#endif
         struct timeval tv;
         tv.tv_sec  = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
